@@ -1,4 +1,4 @@
-"""Command-line bridge for the Astro Stacker 3.1 processing engine."""
+"""Command-line bridge for the Astro Stacker 3.3 Fast processing engine."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import traceback
 import unicodedata
 from pathlib import Path
 
-CLI_VERSION = "3.1"
+CLI_VERSION = "3.3 Fast"
 
 
 def ascii_text(text: str) -> str:
@@ -155,6 +155,8 @@ def build_settings(args: argparse.Namespace, stack_settings_cls):
         "source_folder": str(args.input),
         "output_dir": str(args.output_dir) if args.output_dir else None,
         "use_gpu": args.gpu,
+        "engine": args.engine,
+        "fast_engine_rejection": args.fast_rejection,
         "use_aligned_cache": args.aligned_cache,
         "mosaic_mode": args.mosaic,
         "max_comet_shift": args.max_comet_shift,
@@ -203,6 +205,48 @@ def output_path_for(args: argparse.Namespace) -> Path:
     return output_dir / name
 
 
+def configure_fast_engine_path(args: argparse.Namespace) -> None:
+    """Make a separately distributed Fast Engine package importable by the CLI."""
+    candidates = []
+    if args.fast_engine_path:
+        candidates.append(args.fast_engine_path)
+    cli_dir = Path(__file__).resolve().parent
+    candidates.extend((cli_dir / "fast_engine", cli_dir.parent / "fast_engine"))
+    for candidate in candidates:
+        candidate = Path(candidate).expanduser().resolve()
+        package_dir = candidate if (candidate / "__init__.py").is_file() else candidate / "fast_engine"
+        if (package_dir / "__init__.py").is_file() and (package_dir / "engine.py").is_file():
+            parent = str(package_dir.parent)
+            if parent not in sys.path:
+                sys.path.insert(0, parent)
+            cache_dir = Path.home() / ".cache" / "AstroStacker" / "numba"
+            if sys.platform == "darwin":
+                cache_dir = Path.home() / "Library" / "Caches" / "AstroStacker" / "numba"
+            elif os.name == "nt":
+                cache_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AstroStacker" / "numba"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("NUMBA_CACHE_DIR", str(cache_dir))
+            return
+
+
+def fast_engine_dependency_error(detail: str, interpreter: str, cli_path: Path) -> str:
+    cli_dir = cli_path.resolve().parent
+    requirements = cli_dir / "requirements.txt"
+    if not requirements.is_file():
+        requirements = cli_dir / "AS_Stacker_PI_Plugin" / "requirements.txt"
+    if not requirements.is_file():
+        requirements = cli_dir / "packaging" / "requirements-base.txt"
+    package_dir = cli_dir / "fast_engine"
+    return (
+        "Fast Engine was selected, but it is unavailable in the Python interpreter "
+        f"configured in PixInsight.\nReason: {detail}\n\n"
+        f"Install dependencies with:\n\"{interpreter}\" -m pip install -r \"{requirements}\"\n\n"
+        f"Ensure the complete Fast Engine package exists at \"{package_dir}\", or select its folder "
+        "in the PixInsight wrapper's Fast Engine folder field.\n"
+        "Fast Engine was not replaced by Classic; no stacking was started."
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Astro Stacker command line engine for PixInsight wrappers.")
     parser.add_argument("--version", action="version", version=f"Astro Stacker CLI {CLI_VERSION}")
@@ -222,6 +266,12 @@ def parse_args() -> argparse.Namespace:
         default="star_affine",
     )
     parser.add_argument("--stack", choices=["mean", "median", "sigma", "high_rejection"], default="median")
+    parser.add_argument("--engine", choices=["classic", "fast"], default="classic",
+                        help="Stacking engine. Fast supports mono/Bayer 2D FIT/FITS sequences.")
+    parser.add_argument("--fast-engine-path", type=Path, default=None,
+                        help="Fast Engine package folder (optional; auto-detected beside the CLI or its parent).")
+    parser.add_argument("--fast-rejection", choices=["auto", "winsorized", "esd"], default="auto",
+                        help="Pixel rejection for the Fast Engine.")
     parser.add_argument("--sigma", type=float, default=2.5)
     parser.add_argument("--max-images", type=int, default=0)
     parser.add_argument("--raw-only", action="store_true", help="Use only XISF, FIT/FITS and camera RAW files; ignore JPG/PNG/BMP/TIFF previews.")
@@ -276,6 +326,13 @@ def main() -> int:
             if comet_path is None or not comet_path.is_file():
                 raise SystemExit(f"Comet marker frame does not exist: {comet_path}")
 
+    if args.engine == "fast" and args.align in {"comet", "comet_merge", "calibration"}:
+        raise SystemExit("Fast Engine supports translation/star/ECC alignment only; comet and calibration modes are unsupported.")
+    if args.engine == "fast" and args.mosaic:
+        raise SystemExit("Fast Engine does not support mosaic canvas mode.")
+    if args.engine == "fast":
+        configure_fast_engine_path(args)
+
     from astro_stacker_app import (
         StackSettings,
         find_reference_fits_header,
@@ -295,14 +352,34 @@ def main() -> int:
     settings = build_settings(args, StackSettings)
     processes = args.processes if args.processes and args.processes > 1 else auto_processes()
     progress(0, f"Settings: align={settings.align_mode}, stack={settings.stack_mode}, sigma={settings.sigma}, "
+                f"engine={settings.engine}, fast_rejection={settings.fast_engine_rejection}, "
                 f"auto_ref={settings.auto_reference}, quality_filter={settings.quality_filter}, "
                 f"raw_only={getattr(settings, 'raw_only', False)}, keep={settings.keep_percent}, max_star_shift={settings.max_star_shift}, "
                 f"border={settings.star_border_margin}, strict={settings.strict_star_filter}, "
                 f"satellite_trail={getattr(settings, 'satellite_trail_filter', False)}, "
                 f"mosaic={getattr(settings, 'mosaic_mode', False)}, "
                 f"bayer={settings.bayer_pattern}, normalize={settings.normalize_background}, "
-                f"processes={processes}")
-    if processes > 1:
+                f"processes={'managed by Fast Engine' if settings.engine == 'fast' else processes}")
+    actual_engine = settings.engine
+    if settings.engine == "fast":
+        available, detail = engine.fast_engine_status()
+        if not available:
+            raise SystemExit(fast_engine_dependency_error(detail, sys.executable, Path(__file__)))
+        reason = engine.fast_engine_unsupported_reason(settings)
+        if reason is None:
+            try:
+                result = engine.stack_folder_fast_engine(args.input, settings, progress)
+            except engine.FastEngineFallback as exc:
+                reason = str(exc)
+        if reason is not None:
+            progress(0, f"Fast Engine unavailable: {reason}; falling back to classic engine.")
+            actual_engine = "classic (Fast requested; fallback)"
+            settings.engine = "classic"
+            if processes > 1:
+                result = stack_folder_multiprocessing(args.input, settings, processes, progress)
+            else:
+                result = stack_folder(args.input, settings, progress)
+    elif processes > 1:
         result = stack_folder_multiprocessing(args.input, settings, processes, progress)
     else:
         result = stack_folder(args.input, settings, progress)
@@ -324,6 +401,8 @@ def main() -> int:
         "stack_mode": settings.stack_mode,
         "sigma": float(settings.sigma),
         "bayer_pattern": getattr(settings, "bayer_pattern", "auto"),
+        "engine": actual_engine,
+        "fast_rejection": args.fast_rejection if args.engine == "fast" else None,
     }
     save_stack_fits(output_path, result, source_header=source_header, stack_info=stack_info)
     selection = dict(getattr(engine, "LAST_STACK_SELECTION", {}) or {})
@@ -337,6 +416,8 @@ def main() -> int:
         f"Output: {output_path}",
         f"align={settings.align_mode}",
         f"stack={settings.stack_mode}",
+        f"engine={actual_engine}",
+        f"fast_rejection={args.fast_rejection if args.engine == 'fast' else 'n/a'}",
         f"sigma={settings.sigma}",
         f"auto_reference={settings.auto_reference}",
         f"quality_filter={settings.quality_filter}",

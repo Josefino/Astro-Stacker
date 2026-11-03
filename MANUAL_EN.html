@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Astro Stacker 3.1 - User Manual</title>
+<title>Astro Stacker 3.3 Fast - User Manual</title>
 <style>
 @page { margin: 18mm 16mm; }
 body {
@@ -41,7 +41,7 @@ strong { color: #111827; }
 </style>
 </head>
 <body>
-<h1>Astro Stacker 3.1 - User Manual</h1>
+<h1>Astro Stacker 3.3 Fast - User Manual</h1>
 <p>Astro Stacker is an application for stacking astronomical images from DSLR and mirrorless cameras, astronomy cameras, and smart telescopes. It loads a sequence of Light frames, optionally applies Flat/Bias/Dark calibration, aligns the frames on stars or a comet, stacks the result, and provides preview tools for inspection and export.</p>
 <p>The program starts with a short splash screen and opens maximized so the preview, side panels, and diagnostic table have enough room. The linear XISF/FIT output remains suitable for further processing. Most controls in the right panel affect the preview and PNG/JPG/TIFF export, not the original linear data.</p>
 <h2>1. What Astro Stacker Does</h2>
@@ -58,6 +58,8 @@ strong { color: #111827; }
 <li>Provides preview tools with histogram, curves, color controls, background balancing, and Balance.</li>
 <li>Exports linear XISF/FIT or visually adjusted PNG/JPG/TIFF.</li>
 <li>Controls one or more ASCOM Alpaca cameras and sends their exposures to a shared Live Stack folder.</li>
+<li>Solves image coordinates through Auto, CEDAR, ASTAP CLI, or Tetra3 plate-solving backends.</li>
+<li>Annotates solved images with Messier, NGC, IC, and Sharpless catalog objects.</li>
 <li>Includes the PixInsight wrapper package for users who want to run the CLI stacker from PixInsight.</li>
 </ul>
 <h2>2. Quick Start for Normal Stacking</h2>
@@ -92,6 +94,24 @@ strong { color: #111827; }
 <p>Each selected camera runs independently, reports its own status, and writes completed exposures into the same folder. Live Stack waits for complete files and can safely process frames arriving from several cameras at nearly the same time.</p>
 <p>All cameras must be reachable from the computer at the same time, normally through one LAN, Wi-Fi router, or multiple correctly configured network adapters. Direct camera Wi-Fi may disconnect normal Internet access. Camera discovery uses Alpaca discovery plus a direct query to the entered address.</p>
 <p>Astro Stacker accepts Alpaca JSON images and binary <code>ImageBytes</code> responses. Bayer FIT metadata supplied by the camera is preserved for automatic debayering. The interface has been tested with Pegasus SmartEye and Seestar cameras.</p>
+<h2>2B. Plate Solving and Catalog Object Labels</h2>
+<p>The <strong>Plate</strong> menu provides offline plate solving for the current opened image or stacked result. It is useful for identifying the sky position, checking field rotation, measuring pixel scale, and adding object labels to the visual image.</p>
+<h3>Solver Backends</h3>
+<ul>
+<li><strong>Auto</strong> tries CEDAR first, then ASTAP CLI, then Tetra3, and stops after the first successful solution.</li>
+<li><strong>CEDAR</strong> uses the local cedar-solve implementation and a compatible Tetra3-style <code>.npz</code> database.</li>
+<li><strong>ASTAP CLI</strong> calls an external ASTAP command-line solver and the selected ASTAP database, for example <code>d50</code>.</li>
+<li><strong>Tetra3</strong> uses ESA Tetra3 and a compatible local <code>.npz</code> database.</li>
+</ul>
+<p>ASTAP CLI tries the entered short-side FOV and nearby <strong>-10%</strong>, <strong>+10%</strong>, <strong>-30%</strong>, and <strong>+30%</strong> values. CEDAR and Tetra3 need a database that matches the image field of view. Small-FOV work may require a custom database.</p>
+<p>Solver windows remember the last used FOV, database paths, ASTAP CLI path, CEDAR folder, timeout, image edge, and related settings. This makes repeated testing much faster.</p>
+<p>For plate solving, Astro Stacker internally prepares a monochrome solver image. Opened FIT files can be passed directly to ASTAP so the external solver can use the original FIT header.</p>
+<h3>Results</h3>
+<p>A successful solution shows RA, Dec, roll, FOV, pixel scale, solver image size, match diagnostics, and processing time. RA and Dec are shown in both decimal degrees and the standard astronomical notation.</p>
+<h3>Catalog Labels</h3>
+<p>After a successful solution, choose <strong>Plate &gt; Annotate catalog objects</strong>. Astro Stacker projects objects from the bundled local catalog onto the image. The catalog includes Messier, NGC, IC, and Sharpless HII-region entries.</p>
+<p>Use <strong>Plate &gt; Clear object labels</strong> to remove the overlay.</p>
+<p>Catalog labels are included in visual PNG/JPG/TIFF exports. Linear FIT/FITS and XISF exports remain clean data without visual labels.</p>
 <h2>3. Left Panel - Stacking Controls</h2>
 <p>The left and right side panels can be collapsed with the small arrow button in</p>
 <p>the top-left corner of each panel. When a panel is hidden, only a narrow arrow</p>
@@ -308,7 +328,7 @@ strong { color: #111827; }
 <h2>9. PixInsight Wrapper</h2>
 <p>The release package includes an optional AS_Stacker PixInsight wrapper. It can run the CLI stacker from PixInsight and open the resulting FIT file after completion.</p>
 <p>The wrapper needs a Python environment with the required packages installed.</p>
-<p>The wrapper package in version 3.1 includes the current stacking engine, the Satellite trail option, both DRUNet models, and the AI Star Deconvolution stellar model. Keep the complete <code>AS_Stacker_PI_Plugin</code> folder together. The CLI wrapper produces linear FIT output, so preview-only denoise and star deconvolution are not applied to the stacked FIT file.</p>
+<p>The wrapper package in version 3.3 Fast includes the current stacking engine, the Satellite trail option, both DRUNet models, and the AI Star Deconvolution stellar model. Keep the complete <code>AS_Stacker_PI_Plugin</code> folder together. The CLI wrapper produces linear FIT output, so preview-only denoise and star deconvolution are not applied to the stacked FIT file.</p>
 <h2>10. Recommended Workflows</h2>
 <h3>Normal Deep-Sky Sequence</h3>
 <ul>
@@ -360,19 +380,20 @@ strong { color: #111827; }
 <h3>Windows Installer</h3>
 <p>ASCOM Alpaca camera support uses standard network components and requires no additional Python package.</p>
 <ol>
-<li>Run <code>AstroStacker31_Setup.exe</code>.</li>
+<li>Run <code>AstroStacker33_Fast_CPU_Setup.exe</code>.</li>
 <li>The installer contains the CPU application and, optionally, the NVIDIA CUDA build. Choose CUDA support only on a Windows computer with a supported NVIDIA GPU and a current NVIDIA driver.</li>
 <li>The installer also bundles the Microsoft Visual C++ Runtime and runs it silently when needed.</li>
-<li>A smaller <code>AstroStacker31_Lite_Setup.exe</code> can be built for users who want a CPU-only package without AI denoise, CUDA, ONNX Runtime, PyTorch, or the PixInsight wrapper.</li>
+<li>A smaller <code>AstroStacker33_Fast_Lite_Setup.exe</code> can be built for users who want a CPU-only package without AI denoise, CUDA, ONNX Runtime, PyTorch, or the PixInsight wrapper.</li>
 </ol>
 <h3>macOS DMG</h3>
 <ol>
-<li>Open <code>AstroStacker31_macOS.dmg</code>.</li>
+<li>Open <code>AstroStacker33_Fast_macOS.dmg</code>.</li>
 <li>Drag <strong>AstroStacker.app</strong> to Applications.</li>
 <li>The app bundle contains ONNX Runtime for AI tools and PyTorch for Apple Metal/MPS stacking acceleration.</li>
 </ol>
 <h3>Source Installation for Testing</h3>
 <p>Developers can still use <code>install_astro_stacker_macos.command</code> on macOS, or create a Python environment manually on Windows. End users should normally use the standalone installer or DMG.</p>
-<p>The standalone Windows installer and macOS DMG already contain the splash image, English/Czech manuals, both DRUNet models, the AI Star Deconvolution stellar model, and the PixInsight wrapper package. They do not require a separate Python installation.</p>
+<p>Optional plate-solving backends require their own external files when used from source: ESA Tetra3 needs a compatible <code>.npz</code> database, CEDAR needs the local <code>cedar-solve</code> folder and a compatible database, and ASTAP CLI needs an installed ASTAP command-line solver plus its selected star database.</p>
+<p>The standalone Windows installer and macOS DMG already contain the splash image, English/Czech manuals, both DRUNet models, the AI Star Deconvolution stellar model, the bundled object catalog, and the PixInsight wrapper package. They do not require a separate Python installation.</p>
 </body>
 </html>

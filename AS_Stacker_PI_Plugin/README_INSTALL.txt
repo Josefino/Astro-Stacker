@@ -1,4 +1,4 @@
-AS_Stacker 3.1 PixInsight Wrapper
+AS_Stacker 3.3 Fast PixInsight Wrapper
 =================================
 
 This folder is a self-contained PixInsight wrapper package.
@@ -7,6 +7,7 @@ Included files:
 - AS_Stacker_PI.js             PixInsight Feature Script wrapper
 - astro_stacker_cli.py         command-line bridge
 - astro_stacker_app.py         stacking/calibration/alignment engine
+- fast_engine/                 tiled Fast Engine modules (optional selector in the wrapper)
 - requirements.txt             Python dependencies
 - MANUAL_EN.html               English user manual
 - MANUAL_CZ.html               Czech user manual
@@ -38,6 +39,11 @@ Python environment:
 
    python -m pip install -r requirements.txt
 
+    Fast Engine also requires the complete fast_engine folder. Keep it beside
+    astro_stacker_cli.py/astro_stacker_app.py, or select the folder in the
+    PixInsight wrapper's Fast Engine folder field. The requirements file installs
+    Numba, SciPy, and psutil for this engine.
+
 4. In the wrapper, select the Python executable from that environment.
 
 GPU behavior:
@@ -47,6 +53,13 @@ GPU behavior:
 - Without Metal, CUDA, or DirectML, DRUNet runs on the CPU.
 - AI Star Deconvolution uses the same ONNX Runtime provider selection.
 - The wrapper stacking engine still works when AI denoising is not used.
+- In AS_Stacker, choose Engine = Fast Engine for tiled CFA-based stacking of
+  mono/Bayer 2D FIT/FITS sequences. Choose Auto, Winsorized, or Generalized ESD
+  for Fast Engine rejection. Unsupported modes/formats report a reason and use
+  the classic engine instead.
+- Fast Engine JSON reports are written under the selected output folder in
+  fast_engine_reports. If that location is not writable, the app uses the
+  per-user Astro Stacker application-data folder.
 
 Notes:
 - Keep the models folder next to astro_stacker_app.py.

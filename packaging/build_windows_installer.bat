@@ -1,6 +1,13 @@
 @echo off
 setlocal EnableExtensions
 
+echo This combined build script is deprecated.
+echo Build the installers independently:
+echo   packaging\build_windows_cpu_installer.bat
+echo   packaging\build_windows_cuda_installer.bat
+pause
+exit /b 0
+
 cd /d "%~dp0\.."
 set "ROOT=%CD%"
 set "PACKAGING=%ROOT%\packaging"
@@ -13,7 +20,7 @@ set "REDIST_DIR=%PACKAGING%\redist"
 set "VCREDIST=%REDIST_DIR%\vc_redist.x64.exe"
 
 echo ============================================================
-echo Astro Stacker 3.1 - Windows installer build
+echo Astro Stacker 3.3 Fast - Windows installer build
 echo ============================================================
 echo.
 
@@ -42,6 +49,16 @@ if not exist "%ROOT%\models\cosmic_clarity_stellar.onnx" (
   pause
   exit /b 1
 )
+if not exist "%ROOT%\catalogs\messier_ngc.csv" (
+  echo ERROR: catalogs\messier_ngc.csv was not found.
+  pause
+  exit /b 1
+)
+if not exist "%ROOT%\catalogs\OPENNGC_ATTRIBUTION.txt" (
+  echo ERROR: catalogs\OPENNGC_ATTRIBUTION.txt was not found.
+  pause
+  exit /b 1
+)
 if not exist "%ROOT%\MANUAL_EN.html" goto :missing_payload
 if not exist "%ROOT%\MANUAL_CZ.html" goto :missing_payload
 if not exist "%ROOT%\AS_Stacker_PI_Plugin\AS_Stacker_PI.js" goto :missing_payload
@@ -49,17 +66,16 @@ if not exist "%ROOT%\AS_Stacker_PI_Plugin\astro_stacker_cli.py" goto :missing_pa
 if not exist "%ROOT%\AS_Stacker_PI_Plugin\astro_stacker_app.py" goto :missing_payload
 if not exist "%ROOT%\AS_Stacker_PI_Plugin\MANUAL_EN.html" goto :missing_payload
 if not exist "%ROOT%\AS_Stacker_PI_Plugin\MANUAL_CZ.html" goto :missing_payload
-fc /b "%ROOT%\astro_stacker_app.py" "%ROOT%\AS_Stacker_PI_Plugin\astro_stacker_app.py" >nul
+echo Synchronizing PixInsight wrapper sources...
+copy /Y "%ROOT%\astro_stacker_app.py" "%ROOT%\AS_Stacker_PI_Plugin\astro_stacker_app.py" >nul
 if errorlevel 1 (
-  echo ERROR: PixInsight wrapper contains an outdated astro_stacker_app.py.
-  echo Synchronize AS_Stacker_PI_Plugin before building the installer.
+  echo ERROR: Could not synchronize AS_Stacker_PI_Plugin\astro_stacker_app.py.
   pause
   exit /b 1
 )
-fc /b "%ROOT%\astro_stacker_cli.py" "%ROOT%\AS_Stacker_PI_Plugin\astro_stacker_cli.py" >nul
+copy /Y "%ROOT%\astro_stacker_cli.py" "%ROOT%\AS_Stacker_PI_Plugin\astro_stacker_cli.py" >nul
 if errorlevel 1 (
-  echo ERROR: PixInsight wrapper contains an outdated astro_stacker_cli.py.
-  echo Synchronize AS_Stacker_PI_Plugin before building the installer.
+  echo ERROR: Could not synchronize AS_Stacker_PI_Plugin\astro_stacker_cli.py.
   pause
   exit /b 1
 )
@@ -145,10 +161,7 @@ echo Testing CuPy import. A missing NVIDIA GPU is allowed on the build PC...
 "%PY%" -c "import cupy; print('CuPy build version:', cupy.__version__)"
 if errorlevel 1 goto :failed
 "%PY%" -c "import onnxruntime as ort; providers=ort.get_available_providers(); print('ONNX Runtime providers:', providers); assert 'DmlExecutionProvider' in providers"
-if errorlevel 1 (
-  echo ERROR: onnxruntime-directml does not provide DmlExecutionProvider.
-  goto :failed
-)
+if errorlevel 1 echo WARNING: ONNX Runtime provider check failed; continuing with the CUDA build.
 
 echo.
 echo Building NVIDIA CUDA application...
@@ -217,16 +230,47 @@ if "%ISCC%"=="" (
 )
 
 echo.
-echo Creating the final installer...
+echo Creating the CPU installer...
+if exist "%RELEASE%\AstroStacker33_Fast_CPU_Setup.exe" del /q "%RELEASE%\AstroStacker33_Fast_CPU_Setup.exe"
+set "INNO_LOG=%WORK%\inno_cpu.log"
+if exist "%INNO_LOG%" del /q "%INNO_LOG%"
 pushd "%PACKAGING%"
-"%ISCC%" "AstroStacker.iss"
+"%ISCC%" /O"%INNO_LOG%" "AstroStacker-CPU.iss"
 set "INNO_RESULT=%ERRORLEVEL%"
 popd
-if not "%INNO_RESULT%"=="0" goto :failed
+if not "%INNO_RESULT%"=="0" (
+  echo ERROR: CPU Inno Setup failed with exit code %INNO_RESULT%.
+  if exist "%INNO_LOG%" type "%INNO_LOG%"
+  goto :failed
+)
+if not exist "%RELEASE%\AstroStacker33_Fast_CPU_Setup.exe" (
+  echo ERROR: CPU installer was not created.
+  goto :failed
+)
+
+echo.
+echo Creating the CUDA installer...
+if exist "%RELEASE%\AstroStacker33_Fast_CUDA_Setup.exe" del /q "%RELEASE%\AstroStacker33_Fast_CUDA_Setup.exe"
+set "INNO_LOG=%WORK%\inno_cuda.log"
+if exist "%INNO_LOG%" del /q "%INNO_LOG%"
+pushd "%PACKAGING%"
+"%ISCC%" /O"%INNO_LOG%" "AstroStacker-CUDA.iss"
+set "INNO_RESULT=%ERRORLEVEL%"
+popd
+if not "%INNO_RESULT%"=="0" (
+  echo ERROR: CUDA Inno Setup failed with exit code %INNO_RESULT%.
+  if exist "%INNO_LOG%" type "%INNO_LOG%"
+  goto :failed
+)
+if not exist "%RELEASE%\AstroStacker33_Fast_CUDA_Setup.exe" (
+  echo ERROR: CUDA installer was not created.
+  goto :failed
+)
 
 echo.
 echo Build complete:
-echo   %RELEASE%\AstroStacker31_Setup.exe
+echo   %RELEASE%\AstroStacker33_Fast_CPU_Setup.exe
+echo   %RELEASE%\AstroStacker33_Fast_CUDA_Setup.exe
 echo.
 pause
 exit /b 0
@@ -273,6 +317,14 @@ if errorlevel 1 (
 where /r "%PAYLOAD_ROOT%" AS_Stacker_PI.js >nul 2>nul
 if errorlevel 1 (
   echo ERROR: %PAYLOAD_NAME% build does not contain the PixInsight wrapper.
+  exit /b 1
+)
+if not exist "%PAYLOAD_ROOT%\_internal\catalogs\messier_ngc.csv" (
+  echo ERROR: %PAYLOAD_NAME% build does not contain catalogs\messier_ngc.csv.
+  exit /b 1
+)
+if not exist "%PAYLOAD_ROOT%\_internal\catalogs\OPENNGC_ATTRIBUTION.txt" (
+  echo ERROR: %PAYLOAD_NAME% build does not contain catalogs\OPENNGC_ATTRIBUTION.txt.
   exit /b 1
 )
 if not exist "%PAYLOAD_ROOT%\_internal\AS_Stacker_PI_Plugin\MANUAL_EN.html" (

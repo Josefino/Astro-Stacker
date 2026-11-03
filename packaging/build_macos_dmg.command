@@ -10,15 +10,19 @@ DIST="$ROOT/dist_installer_macos"
 WORK="$ROOT/build_installer_macos"
 RELEASE="$ROOT/release"
 STAGING="$WORK/dmg"
-DMG="$RELEASE/AstroStacker31_macOS.dmg"
+DMG="$RELEASE/AstroStacker33_Fast_macOS.dmg"
 
 echo "============================================================"
-echo "Astro Stacker 3.1 - macOS DMG build"
+echo "Astro Stacker 3.3 Fast - macOS DMG build"
 echo "============================================================"
 echo
 
 if [ ! -f "$ROOT/astro_stacker_app.py" ]; then
   echo "ERROR: astro_stacker_app.py was not found."
+  exit 1
+fi
+if [ ! -f "$ROOT/fast_engine/engine.py" ]; then
+  echo "ERROR: fast_engine/engine.py was not found."
   exit 1
 fi
 if [ ! -f "$ROOT/AstroStacker_intro.png" ]; then
@@ -35,6 +39,12 @@ if [ ! -f "$ROOT/models/COSMIC_CLARITY_STELLAR_LICENSE.txt" ]; then
   echo "ERROR: models/COSMIC_CLARITY_STELLAR_LICENSE.txt was not found."
   exit 1
 fi
+for CATALOG_FILE in messier_ngc.csv OPENNGC_ATTRIBUTION.txt; do
+  if [ ! -f "$ROOT/catalogs/$CATALOG_FILE" ]; then
+    echo "ERROR: catalogs/$CATALOG_FILE was not found."
+    exit 1
+  fi
+done
 for REQUIRED in \
   "$ROOT/MANUAL_EN.html" \
   "$ROOT/MANUAL_CZ.html" \
@@ -118,9 +128,29 @@ for REQUIRED_NAME in \
   AstroStacker_intro.png \
   MANUAL_EN.html \
   MANUAL_CZ.html \
+  messier_ngc.csv \
+  OPENNGC_ATTRIBUTION.txt \
   AS_Stacker_PI.js; do
   if ! find "$APP" -type f -name "$REQUIRED_NAME" -print -quit | grep -q .; then
     echo "ERROR: AstroStacker.app does not contain $REQUIRED_NAME"
+    exit 1
+  fi
+done
+FROZEN_EXECUTABLE="$APP/Contents/MacOS/AstroStacker"
+if [ ! -x "$FROZEN_EXECUTABLE" ]; then
+  echo "ERROR: frozen AstroStacker executable was not found."
+  exit 1
+fi
+ARCHIVE_LIST="$("$VENV/bin/pyi-archive_viewer" --recursive --brief "$FROZEN_EXECUTABLE")"
+for FAST_MODULE in fast_engine fast_engine.engine fast_engine.integration fast_engine.registration fast_engine.rejection_cpu fast_engine.rejection_gpu fast_engine.vng_unrolled; do
+  if ! grep -Fxq " $FAST_MODULE" <<< "$ARCHIVE_LIST"; then
+    echo "ERROR: frozen AstroStacker executable does not contain $FAST_MODULE"
+    exit 1
+  fi
+done
+for FAST_PACKAGE in numba scipy psutil; do
+  if ! grep -Eq "^[[:space:]]$FAST_PACKAGE$" <<< "$ARCHIVE_LIST"; then
+    echo "ERROR: AstroStacker.app does not contain $FAST_PACKAGE"
     exit 1
   fi
 done
@@ -161,7 +191,7 @@ ln -s /Applications "$STAGING/Applications"
 
 rm -f "$DMG"
 hdiutil create \
-  -volname "Astro Stacker 3.1" \
+  -volname "Astro Stacker 3.3 Fast" \
   -srcfolder "$STAGING" \
   -ov \
   -format UDZO \

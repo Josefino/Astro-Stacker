@@ -18,6 +18,10 @@ English overview:
   visual PNG/JPG/TIFF export, and linear unstretched FIT/FITS export
 - supports CPU multiprocessing and optional NVIDIA CUDA/CuPy or Apple
   Metal/MPS acceleration with an automatic CPU fallback
+- optional Fast Engine (package fast_engine):
+  quality and star catalogues measured on CFA data, then tile-by-tile
+  VNG + Keys integration in RAM with Winsorized or ESD rejection and no
+  intermediate files
 
 Cesky prehled:
 - nacita sekvence snimku i samostatne nahledy: XISF, FIT/FITS, foto RAW, TIFF, PNG,
@@ -36,6 +40,9 @@ Cesky prehled:
   PNG/JPG/TIFF export a linearni nestretchovany FIT/FITS export
 - podporuje CPU multiprocessing a volitelnou NVIDIA CUDA/CuPy nebo Apple
   Metal/MPS akceleraci s automatickym fallbackem na CPU
+- volitelny Fast Engine (balicek fast_engine):
+  kvalita a katalogy hvezd primo z CFA dat, pak integrace po dlazdicich
+  v RAM (VNG + Keys, Winsorized nebo ESD) bez mezisouboru
 
 Installation / Instalace:
     pip install PySide6 opencv-python numpy pillow astropy rawpy xisf
@@ -43,17 +50,28 @@ Installation / Instalace:
     pip install "cupy-cuda12x[ctk]"
     optional Apple Silicon Metal/MPS acceleration / volitelna Apple Metal/MPS akcelerace:
     pip install torch
+    optional Fast Engine / volitelny Fast Engine (slozka fast_engine vedle tohoto souboru):
+    pip install numba scipy psutil
     optional DRUNet ONNX AI denoising / volitelne AI odsumeni DRUNet ONNX:
     pip install onnxruntime
+    optional experimental Tetra3 plate solving / volitelny experimentalni Tetra3 plate solving:
+    pip install "git+https://github.com/esa/tetra3.git"
+    optional experimental CEDAR plate solving / volitelny experimentalni CEDAR plate solving:
+    git clone https://github.com/smroid/cedar-solve.git
 
 Run / Spusteni:
-    python astro_stacker_app.py
+    python astro_stacker_app_plate.py
 """
 
 from __future__ import annotations
 
 import json
 import hashlib
+import html
+import csv
+import importlib
+import importlib.util
+import inspect
 import math
 import os
 import sys
@@ -64,6 +82,7 @@ import socket
 import warnings
 import subprocess
 import tempfile
+import shutil
 import ctypes
 import time
 import urllib.error
@@ -80,7 +99,7 @@ from PIL import Image
 
 
 LOG_PATH: Optional[Path] = None
-APP_VERSION = "3.1"
+APP_VERSION = "3.3 Fast"
 LITE_BUILD = os.environ.get("ASTRO_STACKER_LITE", "").strip() == "1"
 APP_DISPLAY_VERSION = f"{APP_VERSION} Lite" if LITE_BUILD else APP_VERSION
 GITHUB_RELEASES_API_URL = "https://api.github.com/repos/Josefino/Astro-Stacker/releases/latest"
@@ -355,7 +374,7 @@ try:
     from xisf import XISF
 except ImportError:
     XISF = None
-from PySide6.QtCore import QEventLoop, QPoint, QPointF, QRectF, QSize, QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QRectF, QSize, QSettings, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QCursor, QDesktopServices, QIcon, QImage, QPainter, QPen, QPixmap, QPolygon
 from PySide6.QtWidgets import (
     QApplication,
@@ -396,6 +415,29 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".fits", "
 FITS_EXTENSIONS = {".fits", ".fit"}
 LINEAR_ASTRO_EXTENSIONS = FITS_EXTENSIONS | XISF_EXTENSIONS
 RAW_STACK_EXTENSIONS = LINEAR_ASTRO_EXTENSIONS | RAW_EXTENSIONS
+
+
+def normalize_open_paths(raw_paths: Any) -> List[Path]:
+    if raw_paths is None:
+        return []
+    if isinstance(raw_paths, (str, os.PathLike)):
+        raw_paths = [raw_paths]
+
+    normalized: List[Path] = []
+    for raw in raw_paths:
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        if text.startswith("-"):
+            continue
+        candidate = Path(text).expanduser()
+        if candidate.exists() and candidate.is_file() and candidate.suffix.lower() in IMAGE_EXTENSIONS:
+            normalized.append(candidate)
+        elif candidate.suffix.lower() in IMAGE_EXTENSIONS:
+            normalized.append(candidate)
+    return normalized
 
 LAST_STACK_SELECTION: Dict[str, Any] = {}
 ALIGNMENT_CACHE_VERSION = "aligned-v8-full-satellite-mask"
@@ -545,6 +587,37 @@ def get_first_fits_header_safely(path: Path):
 CALIBRATION_ALGORITHM_VERSION = "calibration-v6-average-masters"
 
 
+def stack_progress_text(settings: Any, key: str, **kwargs) -> str:
+    language = getattr(settings, "language", "en")
+    texts = {
+        "prepare_paths": {
+            "cz": "Připravuji seznam snímků a referenci…",
+            "en": "Preparing image list and reference…",
+        },
+        "load_reference": {
+            "cz": "Načítám referenční snímek: {name}",
+            "en": "Loading reference frame: {name}",
+        },
+        "prepare_reference": {
+            "cz": "Připravuji referenci pro alignment…",
+            "en": "Preparing reference for alignment…",
+        },
+        "start_workers": {
+            "cz": "Spouštím CPU workery a předávám referenci ({processes} procesů)…",
+            "en": "Starting CPU workers and passing reference ({processes} processes)…",
+        },
+        "alignment_loaded": {
+            "cz": "Načten alignment ({index}/{total}): {name}",
+            "en": "Loaded alignment ({index}/{total}): {name}",
+        },
+    }
+    template = texts.get(key, {}).get("cz" if language == "cz" else "en", key)
+    try:
+        return template.format(**kwargs)
+    except Exception:
+        return template
+
+
 @dataclass
 class StackSettings:
     align_mode: str = "translation"  # calibration | translation | ecc_affine | star_affine | comet
@@ -584,7 +657,10 @@ class StackSettings:
     source_folder: Optional[str] = None  # složka light snímků pro automatické hledání Bias/Flat/Dark podsložek
     output_dir: Optional[str] = None  # volitelná výstupní složka pro CLI/wrapper režimy s více soubory
     use_gpu: bool = False                  # optional CUDA/CuPy or Apple Metal/MPS acceleration for stacking
+    engine: str = "classic"                # classic | fast (Fast Engine, tile engine, FITS Bayer/mono lights)
+    fast_engine_rejection: str = "auto"         # auto | winsorized | esd  (Fast Engine only)
     use_aligned_cache: bool = False         # cache zarovnaných snímků; default vypnuto kvůli I/O brzdě při alignmentu
+    save_alignment_metadata: bool = False   # ukládá/načítá pouze transformační matice alignmentu, ne celé obrazy
     live_stack_reject_outliers: bool = True   # online kappa-sigma rejection jednotlivých pixelů v Live stacku (letadla, satelity, kosmické záření)
     live_stack_reject_sigma: float = 3.0      # práh odmítnutí pro Live stack (násobek průběžné směrodatné odchylky)
     live_stack_reject_min_frames: int = 4     # počet úvodních snímků bez odmítání, než se ustálí průběžný odhad šumu
@@ -3159,10 +3235,84 @@ def should_stack_tiled_on_cpu(frame_shape: Tuple[int, ...], frame_count: int, mo
     return required >= safe_budget or stack_bytes >= hard_limit, required, available
 
 
+def guard_classic_alignment_memory(
+    frame_shape: Tuple[int, ...],
+    frame_count: int,
+    workers: int = 1,
+    language: str = "cz",
+) -> Tuple[int, int]:
+    """Reject classic stacking before it retains more aligned frames than RAM can safely hold."""
+    frame_bytes = int(np.prod(frame_shape, dtype=np.int64)) * np.dtype(np.float32).itemsize
+    count = max(1, int(frame_count))
+    workers = max(1, min(int(workers), count))
+    # Includes the retained aligned list, reference, and transient decoded/gray/warped
+    # buffers in the parent and each worker. Pool results can temporarily exist twice
+    # while being serialized, so reserve two frame buffers per worker.
+    estimated = frame_bytes * (count + 2 + 2 * workers)
+    available = available_system_memory_bytes()
+    budget = int(available * 0.60) if available > 0 else 4 * (1 << 30)
+    if estimated > budget:
+        gb = 1 << 30
+        if language == "en":
+            message = (
+                f"Classic alignment stopped to protect RAM: about {estimated / gb:.1f} GiB may be needed "
+                f"for {count} aligned frames, but the safe budget is {budget / gb:.1f} GiB. "
+                "Use Fast Engine with mono/Bayer 2D FIT/FITS, reduce the frame count or resolution, "
+                "or add RAM. No frames were stacked."
+            )
+        else:
+            message = (
+                f"Klasické zarovnání bylo zastaveno kvůli ochraně RAM: pro {count} zarovnaných snímků "
+                f"může být potřeba asi {estimated / gb:.1f} GiB, bezpečný limit je {budget / gb:.1f} GiB. "
+                "Použijte Fast Engine pro mono/Bayer 2D FIT/FITS, snižte počet snímků nebo rozlišení, "
+                "případně přidejte RAM. Skládání nebylo spuštěno."
+            )
+        log_debug(message)
+        raise MemoryError(message)
+    log_debug(
+        f"Classic alignment memory preflight: shape={tuple(frame_shape)}, frames={count}, "
+        f"workers={workers}, estimated={estimated}, available={available}, budget={budget}"
+    )
+    return estimated, budget
+
+
+def fits_frame_shape_for_memory(path: Path, settings: StackSettings) -> Optional[Tuple[int, ...]]:
+    """Read FITS dimensions from headers only so large runs can be rejected before decoding a frame."""
+    if Path(path).suffix.lower() not in FITS_EXTENSIONS and Path(path).suffix.lower() != ".fts":
+        return None
+    try:
+        with fits.open(path, memmap=False, lazy_load_hdus=True, do_not_scale_image_data=True) as hdul:
+            for hdu in hdul:
+                header = hdu.header
+                naxis = int(header.get("NAXIS", 0) or 0)
+                if not getattr(hdu, "is_image", False) or naxis < 2:
+                    continue
+                elements = 1
+                for axis in range(1, naxis + 1):
+                    elements *= max(1, int(header.get(f"NAXIS{axis}", 1) or 1))
+                # Bayer FITS is debayered to RGB by the classic pipeline. In auto
+                # mode assume RGB conservatively even when the header lacks CFA tags.
+                pattern = str(getattr(settings, "bayer_pattern", "auto") or "auto").lower()
+                if naxis == 2 and pattern != "mono":
+                    elements *= 3
+                return (elements,)
+    except Exception as exc:
+        log_debug(f"FITS memory preflight could not read header {path}: {exc}")
+    return None
+
+
 def minimum_valid_stack_count(frame_count: int, require_majority_coverage: bool) -> int:
     if not require_majority_coverage:
         return 1
     return max(1, int(frame_count) // 2 + 1)
+
+
+def finalize_stack_array(image: np.ndarray) -> np.ndarray:
+    """Clip and clear invalid samples in place to avoid duplicating a full RGB master."""
+    result = np.asarray(image, dtype=np.float32)
+    np.nan_to_num(result, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    np.clip(result, 0.0, 1.0, out=result)
+    return result
 
 
 def apply_numpy_minimum_coverage(result: np.ndarray, counts: np.ndarray, frame_count: int, require_majority_coverage: bool) -> np.ndarray:
@@ -3375,7 +3525,7 @@ def stack_frames_cpu_tiled_from_sequence(frames: List[np.ndarray], mode: str, si
                     pct = 80 + int((completed / max(1, len(tile_ranges))) * 18)
                     progress_callback(min(98, pct), f"Skladam na CPU po blocich RAM ({completed}/{len(tile_ranges)})...")
                 del tile_result
-    return np.clip(result, 0, 1).astype(np.float32)
+    return finalize_stack_array(result)
 
 
 def stack_frames_cpu_mean_streaming(frames: List[np.ndarray], progress_callback=None) -> np.ndarray:
@@ -3389,7 +3539,7 @@ def stack_frames_cpu_mean_streaming(frames: List[np.ndarray], progress_callback=
             pct = 80 + int(idx / max(1, total) * 18)
             progress_callback(min(98, pct), f"Skladam prumer prubezne ({idx}/{total})...")
     result /= max(1, total)
-    return np.clip(result, 0, 1).astype(np.float32)
+    return finalize_stack_array(result)
 
 
 def gpu_available() -> bool:
@@ -4719,6 +4869,111 @@ def aligned_frame_cache_path(path: Path, reference_path: Path, settings: StackSe
     return aligned_cache_dir(settings, path) / f"aligned_{digest}.npy"
 
 
+def alignment_metadata_cache_key(path: Path, reference_path: Path, settings: StackSettings, predicted_xy: Optional[Tuple[float, float]] = None) -> Tuple[Any, ...]:
+    predicted = None
+    if predicted_xy is not None:
+        predicted = (round(float(predicted_xy[0]), 3), round(float(predicted_xy[1]), 3))
+    return (
+        ALIGNMENT_CACHE_VERSION,
+        file_cache_signature(path),
+        file_cache_signature(reference_path),
+        getattr(settings, "align_mode", ""),
+        float(getattr(settings, "downscale_for_alignment", 0.5)),
+        int(getattr(settings, "max_star_shift", 0)),
+        int(getattr(settings, "max_comet_shift", 0)),
+        int(getattr(settings, "star_border_margin", 0)),
+        bool(getattr(settings, "strict_star_filter", True)),
+        bool(getattr(settings, "satellite_trail_filter", False)),
+        bool(getattr(settings, "comet_refine", True)),
+        int(getattr(settings, "comet_refine_patch", 0)),
+        int(getattr(settings, "comet_refine_search", 0)),
+        getattr(settings, "bayer_pattern", "auto"),
+        predicted,
+        settings_calibration_cache_signature(settings),
+    )
+
+
+def alignment_metadata_cache_path(path: Path, reference_path: Path, settings: StackSettings, predicted_xy: Optional[Tuple[float, float]] = None) -> Path:
+    key = repr(alignment_metadata_cache_key(path, reference_path, settings, predicted_xy)).encode("utf-8", errors="replace")
+    digest = hashlib.sha1(key).hexdigest()
+    return aligned_cache_dir(settings, path) / f"alignment_{digest}.json"
+
+
+def _matrix_from_alignment_metadata(data: Dict[str, Any]) -> Optional[np.ndarray]:
+    try:
+        matrix = np.asarray(data.get("matrix"), dtype=np.float32)
+        if matrix.shape != (2, 3) or not np.all(np.isfinite(matrix)):
+            return None
+        return matrix
+    except Exception:
+        return None
+
+
+def _alignment_metadata_basic_match(data: Dict[str, Any], path: Path, reference_path: Path, settings: StackSettings) -> bool:
+    try:
+        return (
+            str(Path(data.get("path", "")).resolve()) == str(Path(path).resolve())
+            and str(Path(data.get("reference_path", "")).resolve()) == str(Path(reference_path).resolve())
+            and str(data.get("align_mode", "")) == str(getattr(settings, "align_mode", ""))
+        )
+    except Exception:
+        return False
+
+
+def load_alignment_metadata_cache(path: Path, reference_path: Path, settings: StackSettings, predicted_xy: Optional[Tuple[float, float]] = None) -> Optional[np.ndarray]:
+    if not bool(getattr(settings, "save_alignment_metadata", False)):
+        return None
+    signature = repr(alignment_metadata_cache_key(path, reference_path, settings, predicted_xy))
+    cache_path = alignment_metadata_cache_path(path, reference_path, settings, predicted_xy)
+    candidates = [cache_path]
+    if not cache_path.exists():
+        try:
+            candidates.extend(sorted(cache_path.parent.glob("alignment_*.json")))
+        except Exception:
+            pass
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            if data.get("signature") not in (None, signature):
+                continue
+            if data.get("signature") is None and not _alignment_metadata_basic_match(data, path, reference_path, settings):
+                continue
+            matrix = _matrix_from_alignment_metadata(data)
+            if matrix is not None:
+                log_debug(f"Alignment metadata cache hit: {path.name}")
+                return matrix
+        except Exception as exc:
+            log_debug(f"Alignment metadata cache read failed for {path}: {exc}")
+    log_debug(f"Alignment metadata cache miss: {path.name}")
+    return None
+
+
+def save_alignment_metadata_cache(path: Path, reference_path: Path, settings: StackSettings, predicted_xy: Optional[Tuple[float, float]], matrix: np.ndarray) -> None:
+    if not bool(getattr(settings, "save_alignment_metadata", False)):
+        return
+    matrix_arr = np.asarray(matrix, dtype=np.float32)
+    if matrix_arr.shape != (2, 3) or not np.all(np.isfinite(matrix_arr)):
+        return
+    cache_path = alignment_metadata_cache_path(path, reference_path, settings, predicted_xy)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": ALIGNMENT_CACHE_VERSION,
+            "signature": repr(alignment_metadata_cache_key(path, reference_path, settings, predicted_xy)),
+            "path": str(Path(path).resolve()),
+            "reference_path": str(Path(reference_path).resolve()),
+            "align_mode": getattr(settings, "align_mode", ""),
+            "matrix": matrix_arr.tolist(),
+        }
+        temp_path = cache_path.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp_path.replace(cache_path)
+    except Exception as exc:
+        log_debug(f"Alignment metadata cache write failed for {path}: {exc}")
+
+
 def load_aligned_frame_cache(path: Path, reference_path: Path, settings: StackSettings, predicted_xy: Optional[Tuple[float, float]] = None) -> Optional[np.ndarray]:
     if not bool(getattr(settings, "use_aligned_cache", False)) or bool(getattr(settings, "mosaic_mode", False)):
         return None
@@ -5644,13 +5899,26 @@ def stack_folder(folder: Path, settings: StackSettings, progress_callback=None) 
         )
         return None
 
+    if progress_callback:
+        progress_callback(4, stack_progress_text(settings, "prepare_paths"))
+    if progress_callback:
+        progress_callback(4, stack_progress_text(settings, "prepare_paths"))
     paths, reference_path, scores, sequence_paths = prepare_paths_for_alignment_mode(folder, settings, progress_callback)
     satellite_trail_paths = selected_satellite_trail_paths()
     if bool(getattr(settings, "satellite_trail_filter", False)):
         LAST_STACK_SELECTION["satellite_masked_paths"] = sorted(satellite_trail_paths)
 
+    estimated_shape = fits_frame_shape_for_memory(reference_path, settings)
+    if estimated_shape is not None:
+        guard_classic_alignment_memory(estimated_shape, len(paths), workers=1, language=settings.language)
+
+    if progress_callback:
+        progress_callback(6, stack_progress_text(settings, "load_reference", name=reference_path.name))
     reference = load_stack_frame_for_settings(reference_path, settings, flat_frame, bias_frame, dark_frame)
     h, w = reference.shape[:2]
+    guard_classic_alignment_memory(reference.shape, len(paths), workers=1, language=settings.language)
+    if progress_callback:
+        progress_callback(7, stack_progress_text(settings, "prepare_reference"))
     reference_gray = to_gray_float(reference)
     reference_median = np.median(reference.reshape(-1, 3), axis=0) if reference.ndim == 3 else float(np.median(reference))
 
@@ -5688,27 +5956,33 @@ def stack_folder(folder: Path, settings: StackSettings, progress_callback=None) 
             warped = img
             matrix = np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float32)
         else:
-            moving_gray = to_gray_float(img)
-            if progress_callback:
-                progress_callback(10 + int((idx + 1) / total * 60), f"Zarovnávám ({idx + 1}/{total}): {path.name}")
-            if settings.align_mode == "comet":
-                if settings.manual_comet_xy is not None and predicted_xy is not None:
-                    matrix = comet_alignment_matrix_with_optional_refine(reference_gray, moving_gray, settings, predicted_xy)
-                else:
-                    matrix = estimate_comet_translation(reference_gray, moving_gray, settings.downscale_for_alignment, settings.star_border_margin, settings.max_comet_shift, settings.manual_comet_xy)
-            elif settings.align_mode == "star_affine":
-                matrix = estimate_star_affine(reference_gray, moving_gray, settings.downscale_for_alignment, settings.max_star_shift, settings.star_border_margin, settings.strict_star_filter, allow_fallback=False)
-                if matrix is None:
-                    if progress_callback:
-                        if is_effectively_black_frame(img):
-                            progress_callback(10 + int((idx + 1) / total * 60), f"Vyřazuji černý snímek bez hvězd ({idx + 1}/{total}): {path.name}")
-                        else:
-                            progress_callback(10 + int((idx + 1) / total * 60), f"Vyřazuji bez platného star alignmentu ({idx + 1}/{total}): {path.name}")
-                    continue
-            elif settings.align_mode == "ecc_affine":
-                matrix = estimate_ecc_affine(reference_gray, moving_gray, settings.downscale_for_alignment)
+            matrix = load_alignment_metadata_cache(path, reference_path, settings, predicted_xy)
+            if matrix is not None:
+                if progress_callback:
+                    progress_callback(10 + int((idx + 1) / total * 60), f"Načítám alignment ({idx + 1}/{total}): {path.name}")
             else:
-                matrix = estimate_translation(reference_gray, moving_gray, settings.downscale_for_alignment)
+                moving_gray = to_gray_float(img)
+                if progress_callback:
+                    progress_callback(10 + int((idx + 1) / total * 60), f"Zarovnávám ({idx + 1}/{total}): {path.name}")
+                if settings.align_mode == "comet":
+                    if settings.manual_comet_xy is not None and predicted_xy is not None:
+                        matrix = comet_alignment_matrix_with_optional_refine(reference_gray, moving_gray, settings, predicted_xy)
+                    else:
+                        matrix = estimate_comet_translation(reference_gray, moving_gray, settings.downscale_for_alignment, settings.star_border_margin, settings.max_comet_shift, settings.manual_comet_xy)
+                elif settings.align_mode == "star_affine":
+                    matrix = estimate_star_affine(reference_gray, moving_gray, settings.downscale_for_alignment, settings.max_star_shift, settings.star_border_margin, settings.strict_star_filter, allow_fallback=False)
+                    if matrix is None:
+                        if progress_callback:
+                            if is_effectively_black_frame(img):
+                                progress_callback(10 + int((idx + 1) / total * 60), f"Vyřazuji černý snímek bez hvězd ({idx + 1}/{total}): {path.name}")
+                            else:
+                                progress_callback(10 + int((idx + 1) / total * 60), f"Vyřazuji bez platného star alignmentu ({idx + 1}/{total}): {path.name}")
+                        continue
+                elif settings.align_mode == "ecc_affine":
+                    matrix = estimate_ecc_affine(reference_gray, moving_gray, settings.downscale_for_alignment)
+                else:
+                    matrix = estimate_translation(reference_gray, moving_gray, settings.downscale_for_alignment)
+                save_alignment_metadata_cache(path, reference_path, settings, predicted_xy, matrix)
             if getattr(settings, "mosaic_mode", False):
                 warped = img
             else:
@@ -5742,7 +6016,290 @@ def stack_folder(folder: Path, settings: StackSettings, progress_callback=None) 
 
     if progress_callback:
         progress_callback(100, "Hotovo")
-    return np.clip(result, 0, 1)
+    return finalize_stack_array(result)
+
+
+# ---------------------------------------------------------------------------
+# Fast Engine (balíček fast_engine vedle tohoto souboru)
+# ---------------------------------------------------------------------------
+# Architektura podle technické zprávy z 30. 10. 2026: kvalita a katalogy hvězd se
+# měří přímo na CFA datech bez debayeringu, registrace pracuje jen se
+# souřadnicemi hvězd a výstup se skládá po dlaždicích v RAM (kosmetika, VNG a
+# Keys warp v jednom průchodu, Winsorized nebo ESD, vážený průměr). Na disk se
+# nezapisují žádné mezisnímky.
+
+FAST_ENGINE_STATUS: Optional[Tuple[bool, str]] = None
+FAST_ENGINE_WARMUP_STATE: Dict[str, Any] = {"started": False, "done": False, "seconds": None, "error": None}
+FAST_ENGINE_SUPPORTED_ALIGN_MODES = {"translation", "ecc_affine", "star_affine"}
+
+
+class FastEngineFallback(Exception):
+    """Fast Engine cannot process this input; the classic pipeline is used."""
+
+
+def fast_engine_status() -> Tuple[bool, str]:
+    """(available, detail). Cached; never raises."""
+    global FAST_ENGINE_STATUS
+    if FAST_ENGINE_STATUS is None:
+        try:
+            if getattr(sys, "frozen", False):
+                cache_root = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".cache")) / "AstroStacker" / "numba"
+                if sys.platform == "darwin":
+                    cache_root = Path.home() / "Library" / "Caches" / "AstroStacker" / "numba"
+                cache_root.mkdir(parents=True, exist_ok=True)
+                os.environ.setdefault("NUMBA_CACHE_DIR", str(cache_root))
+            import numba  # noqa: F401
+            import fast_engine
+            from fast_engine import engine as _fast_engine_module  # noqa: F401
+
+            FAST_ENGINE_STATUS = (True, f"Fast Engine {fast_engine.__version__}, numba {numba.__version__}")
+        except Exception as exc:
+            FAST_ENGINE_STATUS = (False, f"{type(exc).__name__}: {exc}")
+        log_debug(f"Fast Engine status: {FAST_ENGINE_STATUS}")
+    return FAST_ENGINE_STATUS
+
+
+def start_fast_engine_warmup() -> None:
+    """Compile/load the Numba kernels in the background (first run ~20 s)."""
+    if FAST_ENGINE_WARMUP_STATE["started"] or not fast_engine_status()[0]:
+        return
+    FAST_ENGINE_WARMUP_STATE["started"] = True
+
+    def _run():
+        try:
+            from fast_engine import warmup
+
+            FAST_ENGINE_WARMUP_STATE["seconds"] = warmup()
+            log_debug(f"Fast Engine warm-up {FAST_ENGINE_WARMUP_STATE['seconds']:.2f}s")
+        except Exception as exc:
+            FAST_ENGINE_WARMUP_STATE["error"] = str(exc)
+            log_debug(f"Fast Engine warm-up failed: {exc}")
+        finally:
+            FAST_ENGINE_WARMUP_STATE["done"] = True
+
+    import threading
+
+    threading.Thread(target=_run, name="fast-engine-warmup", daemon=True).start()
+
+
+def fast_engine_unsupported_reason(settings: StackSettings) -> Optional[str]:
+    cz = getattr(settings, "language", "cz") != "en"
+    ok, detail = fast_engine_status()
+    if not ok:
+        return (f"Fast Engine není nainstalovaný ({detail})" if cz
+                else f"Fast Engine is not installed ({detail})")
+    if settings.align_mode not in FAST_ENGINE_SUPPORTED_ALIGN_MODES:
+        return (f"režim zarovnání '{settings.align_mode}' Fast Engine nepodporuje" if cz
+                else f"alignment mode '{settings.align_mode}' is not supported by Fast Engine")
+    if getattr(settings, "mosaic_mode", False):
+        return "Fast Engine mozaiku nepodporuje" if cz else "mosaic mode is not supported by Fast Engine"
+    return None
+
+
+def fast_engine_light_paths(folder: Path, settings: StackSettings) -> List[Path]:
+    """Light frames for Fast Engine, respecting review/manual selections."""
+    if getattr(settings, "preselected_paths", ()):
+        paths = [Path(p) for p in settings.preselected_paths]
+    else:
+        paths = sequence_paths_for_folder(folder, settings.max_images, settings)
+        paths = [p for p in paths if not looks_like_calibration_frame(p)]
+    manual = set()
+    for p in getattr(settings, "manual_excluded_paths", ()) or ():
+        try:
+            manual.add(str(Path(p).resolve()))
+        except Exception:
+            manual.add(str(p))
+    out = []
+    for p in paths:
+        try:
+            key = str(Path(p).resolve())
+        except Exception:
+            key = str(p)
+        if key in manual:
+            continue
+        out.append(Path(p))
+    fits_paths = [p for p in out if p.suffix.lower() in FITS_EXTENSIONS or p.suffix.lower() == ".fts"]
+    if not fits_paths:
+        cz = getattr(settings, "language", "cz") != "en"
+        raise FastEngineFallback("ve složce nejsou FIT/FITS light snímky" if cz else "no FIT/FITS light frames in the folder")
+    return fits_paths
+
+
+def fast_engine_report_dir(settings: Optional[StackSettings] = None) -> Path:
+    """Choose a writable report location, preferring the CLI/UI output folder."""
+    candidates: List[Path] = []
+    output_dir = getattr(settings, "output_dir", None) if settings is not None else None
+    source_folder = getattr(settings, "source_folder", None) if settings is not None else None
+    if output_dir:
+        candidates.append(Path(output_dir).expanduser() / "fast_engine_reports")
+    elif source_folder:
+        candidates.append(Path(source_folder).expanduser() / "astro_stacker_output" / "fast_engine_reports")
+
+    try:
+        candidates.append(init_log_path().parent / "fast_engine_reports")
+    except Exception:
+        pass
+    if sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Application Support" / "AstroStacker" / "fast_engine_reports")
+    elif os.name == "nt":
+        app_data = os.environ.get("LOCALAPPDATA")
+        if app_data:
+            candidates.append(Path(app_data) / "AstroStacker" / "fast_engine_reports")
+    candidates.append(Path.home() / ".astrostacker" / "fast_engine_reports")
+
+    last_error = None
+    for folder in candidates:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / ".write_test"
+            probe.touch(exist_ok=True)
+            probe.unlink(missing_ok=True)
+            return folder
+        except OSError as exc:
+            last_error = exc
+            log_debug(f"Fast Engine report folder unavailable: {folder}: {exc}")
+    raise OSError(f"No writable Fast Engine report directory found: {last_error}")
+
+
+def stack_folder_fast_engine(folder: Path, settings: StackSettings, progress_callback=None) -> np.ndarray:
+    """Stack with Fast Engine. Raises FastEngineFallback when the input needs
+    the classic pipeline (RGB masters, unsupported FITS, ...)."""
+    global LAST_STACK_SELECTION
+    from fast_engine import EngineConfig, stack as fast_engine_stack
+    from fast_engine.engine import Cancelled as FastEngineCancelled
+    from fast_engine.fitsio import FrameFormatError
+
+    try:
+        from PySide6.QtCore import QThread as _QThread
+
+        worker_thread = _QThread.currentThread()
+    except Exception:
+        worker_thread = None
+    cz = getattr(settings, "language", "cz") != "en"
+    CALIBRATION_SIGNATURE_CACHE.clear()
+    set_bayer_pattern_override(getattr(settings, "bayer_pattern", "auto"))
+    paths = fast_engine_light_paths(folder, settings)
+
+    flat, bias, dark = load_calibration_frames(settings, progress_callback)
+    for name, master in (("Flat", flat), ("Bias", bias), ("Dark", dark)):
+        if master is not None and np.asarray(master).ndim != 2:
+            raise FastEngineFallback(
+                f"{name} master není 2D senzorový (CFA) snímek" if cz
+                else f"{name} master is not a 2D sensor (CFA) frame")
+
+    sigma = float(getattr(settings, "sigma", 3.0) or 3.0)
+    reference = None
+    if not getattr(settings, "auto_reference", True) and getattr(settings, "manual_reference_path", None):
+        reference = settings.manual_reference_path
+    elif getattr(settings, "preselected_reference_path", None):
+        reference = settings.preselected_reference_path
+    cfg = EngineConfig(
+        rejection=getattr(settings, "fast_engine_rejection", "auto") or "auto",
+        kappa_low=sigma,
+        kappa_high=max(1.0, sigma - 0.5),
+        engine="gpu" if getattr(settings, "use_gpu", False) else "cpu",
+        bayer_pattern=getattr(settings, "bayer_pattern", "auto") or "auto",
+        border_margin=int(getattr(settings, "star_border_margin", 16) or 16),
+        max_shift=float(getattr(settings, "max_star_shift", 180) or 180),
+        include_diagnostics=False,
+    )
+
+    phases_cz = (("Preparing kernels", "Fast Engine: příprava jader Numba"),
+                 ("Inspecting frames", "Fast Engine: inspekce snímků na CFA"),
+                 ("Registering", "Fast Engine: registrace podle hvězd"),
+                 ("Integrating tile", "Fast Engine: integrace dlaždice"),
+                 ("Integrating", "Fast Engine: integrace"),
+                 ("Done", "Hotovo"))
+    phases_en = (("Preparing kernels", "Fast Engine: preparing Numba kernels"),
+                 ("Inspecting frames", "Fast Engine: inspecting frames on CFA"),
+                 ("Registering", "Fast Engine: registering by stars"),
+                 ("Integrating tile", "Fast Engine: integrating tile"),
+                 ("Integrating", "Fast Engine: integrating"),
+                 ("Done", "Done"))
+
+    def engine_progress(fraction: float, message: str):
+        text = message
+        for src_text, dst_text in (phases_cz if cz else phases_en):
+            if message.startswith(src_text):
+                text = dst_text + message[len(src_text):]
+                break
+        if progress_callback:
+            progress_callback(int(round(fraction * 99)), text)
+
+    def cancel_requested() -> bool:
+        return bool(worker_thread is not None and worker_thread.isInterruptionRequested())
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    report_path = fast_engine_report_dir(settings) / f"fast_engine_{stamp}.json"
+    try:
+        result = fast_engine_stack(
+            [str(p) for p in paths], cfg, flat=flat, bias=bias, dark=dark, reference=reference,
+            report_path=str(report_path), progress=engine_progress, cancel=cancel_requested,
+            log=lambda m: log_debug(f"Fast Engine: {m}"),
+        )
+    except FastEngineCancelled:
+        raise ProcessingCancelled()
+    except FrameFormatError as exc:
+        raise FastEngineFallback(str(exc))
+
+    rep = result.report
+    log_debug(
+        "Fast Engine done: "
+        f"used={rep['frames_used']} rejected={rep['frames_rejected']} "
+        f"method={rep['integration']['method']} engine={rep['integration']['engine']} "
+        f"times={rep['timings_s']} report={report_path}"
+    )
+
+    def _res(p) -> str:
+        try:
+            return str(Path(p).resolve())
+        except Exception:
+            return str(p)
+
+    all_paths = [_res(p) for p in sequence_paths_for_folder(folder, settings.max_images, settings)]
+    used = [_res(p) for p in result.used_paths]
+    used_set = set(used)
+    quality_rejected = [_res(p) for p, why in result.rejected.items() if not why.startswith("registration")]
+    align_rejected = [_res(p) for p, why in result.rejected.items() if why.startswith("registration")]
+    weights = {}
+    for row in rep.get("frames", []):
+        if row.get("weight") is not None and row.get("path"):
+            weights[_res(row["path"])] = float(row["weight"])
+    LAST_STACK_SELECTION = {
+        "folder": _res(folder),
+        "all_paths": all_paths,
+        "light_paths": all_paths,
+        "selected_paths": [_res(p) for p in paths],
+        "used_paths": used,
+        "excluded_paths": [p for p in all_paths if p not in used_set],
+        "quality_excluded_paths": quality_rejected,
+        "alignment_rejected_paths": align_rejected,
+        "manual_excluded_paths": list(getattr(settings, "manual_excluded_paths", ()) or ()),
+        "reference_path": _res(result.anchor_path),
+        "scores": weights,
+        "quality_metrics": {},
+        "quality_filter": True,
+        "fast_engine_report": str(report_path),
+        "fast_engine_peak_rss": int(rep.get("peak_rss_bytes") or 0),
+        "fast_engine_rejected": dict(result.rejected),
+    }
+    if progress_callback:
+        t = rep["timings_s"]
+        integ = rep["integration"]
+        summary = (
+            f"Fast Engine: {rep['frames_used']} snímků, {integ['method']}, {integ['engine']}, "
+            f"inspekce {t['inspection']:.1f} s, registrace {t['registration']:.1f} s, integrace {t['integration']:.1f} s"
+            if cz else
+            f"Fast Engine: {rep['frames_used']} frames, {integ['method']}, {integ['engine']}, "
+            f"inspection {t['inspection']:.1f} s, registration {t['registration']:.1f} s, integration {t['integration']:.1f} s"
+        )
+        progress_callback(99, summary)
+    img = result.as_hwc()
+    if img.ndim == 2:
+        img = np.repeat(img[..., None], 3, axis=2)
+    np.nan_to_num(img, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    np.clip(img, 0, 1, out=img)
+    return img
 
 
 
@@ -7202,11 +7759,12 @@ def process_single_image_mp(args: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
     set_bayer_pattern_override(getattr(settings, "bayer_pattern", "auto"))
     h, w = reference.shape[:2]
     predicted_xy = args.get("manual_comet_predicted_xy")
+    alignment_metadata_hit = False
 
     if path != reference_path and settings.align_mode != "calibration":
         cached_warped = load_aligned_frame_cache(path, reference_path, settings, predicted_xy)
         if cached_warped is not None and cached_warped.shape[:2] == (h, w):
-            return str(path), np.clip(cached_warped, 0, 1).astype(np.float32)
+            return str(path), np.clip(cached_warped, 0, 1).astype(np.float32), True
 
     img = load_stack_frame_for_settings(
         path,
@@ -7233,20 +7791,25 @@ def process_single_image_mp(args: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
         warped = img
         matrix = np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float32)
     else:
-        moving_gray = to_gray_float(img)
-        if settings.align_mode == "comet":
-            if settings.manual_comet_xy is not None and predicted_xy is not None:
-                matrix = comet_alignment_matrix_with_optional_refine(reference_gray, moving_gray, settings, predicted_xy)
-            else:
-                matrix = estimate_comet_translation(reference_gray, moving_gray, settings.downscale_for_alignment, settings.star_border_margin, settings.max_comet_shift, settings.manual_comet_xy)
-        elif settings.align_mode == "star_affine":
-            matrix = estimate_star_affine(reference_gray, moving_gray, settings.downscale_for_alignment, settings.max_star_shift, settings.star_border_margin, settings.strict_star_filter, allow_fallback=False)
-            if matrix is None:
-                return None
-        elif settings.align_mode == "ecc_affine":
-            matrix = estimate_ecc_affine(reference_gray, moving_gray, settings.downscale_for_alignment)
+        matrix = load_alignment_metadata_cache(path, reference_path, settings, predicted_xy)
+        if matrix is not None:
+            alignment_metadata_hit = True
         else:
-            matrix = estimate_translation(reference_gray, moving_gray, settings.downscale_for_alignment)
+            moving_gray = to_gray_float(img)
+            if settings.align_mode == "comet":
+                if settings.manual_comet_xy is not None and predicted_xy is not None:
+                    matrix = comet_alignment_matrix_with_optional_refine(reference_gray, moving_gray, settings, predicted_xy)
+                else:
+                    matrix = estimate_comet_translation(reference_gray, moving_gray, settings.downscale_for_alignment, settings.star_border_margin, settings.max_comet_shift, settings.manual_comet_xy)
+            elif settings.align_mode == "star_affine":
+                matrix = estimate_star_affine(reference_gray, moving_gray, settings.downscale_for_alignment, settings.max_star_shift, settings.star_border_margin, settings.strict_star_filter, allow_fallback=False)
+                if matrix is None:
+                    return None
+            elif settings.align_mode == "ecc_affine":
+                matrix = estimate_ecc_affine(reference_gray, moving_gray, settings.downscale_for_alignment)
+            else:
+                matrix = estimate_translation(reference_gray, moving_gray, settings.downscale_for_alignment)
+            save_alignment_metadata_cache(path, reference_path, settings, predicted_xy, matrix)
         if getattr(settings, "mosaic_mode", False):
             warped = img
         else:
@@ -7260,11 +7823,11 @@ def process_single_image_mp(args: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
     if getattr(settings, "mosaic_mode", False):
         if settings.normalize_background and settings.align_mode != "calibration":
             img = normalize_background(img, reference_median)
-        return str(path), np.clip(img, 0, 1).astype(np.float32), np.asarray(matrix, dtype=np.float32), trail_mask
+        return str(path), np.clip(img, 0, 1).astype(np.float32), np.asarray(matrix, dtype=np.float32), trail_mask, alignment_metadata_hit
     if path != reference_path and settings.align_mode != "calibration":
         save_aligned_frame_cache(path, reference_path, settings, predicted_xy, warped)
 
-    return str(path), np.clip(warped, 0, 1).astype(np.float32)
+    return str(path), np.clip(warped, 0, 1).astype(np.float32), alignment_metadata_hit
 
 
 def stack_folder_multiprocessing(folder: Path, settings: StackSettings, processes: int, progress_callback=None) -> Optional[np.ndarray]:
@@ -7289,18 +7852,42 @@ def stack_folder_multiprocessing(folder: Path, settings: StackSettings, processe
     if bool(getattr(settings, "satellite_trail_filter", False)):
         LAST_STACK_SELECTION["satellite_masked_paths"] = sorted(satellite_trail_paths)
 
+    total = len(paths)
+    requested_processes = max(1, min(int(processes), total))
+    estimated_shape = fits_frame_shape_for_memory(reference_path, settings)
+    if estimated_shape is not None:
+        guard_classic_alignment_memory(
+            estimated_shape, total, workers=requested_processes, language=settings.language
+        )
+
     cv2.setNumThreads(1)
 
     if settings.align_mode != "calibration":
         report_bayer_conversion_if_needed(reference_path, progress_callback, 0)
+    if progress_callback:
+        progress_callback(6, stack_progress_text(settings, "load_reference", name=reference_path.name))
     reference = load_stack_frame_for_settings(reference_path, settings, flat_frame, bias_frame, dark_frame)
     h, w = reference.shape[:2]
+    if progress_callback:
+        progress_callback(7, stack_progress_text(settings, "prepare_reference"))
     reference_gray = to_gray_float(reference)
     reference_median = np.median(reference.reshape(-1, 3), axis=0) if reference.ndim == 3 else float(np.median(reference))
 
-    total = len(paths)
-    requested_processes = max(1, min(int(processes), total))
     processes = limit_processes_for_memory(processes, total, reference, progress_callback)
+    guard_classic_alignment_memory(reference.shape, total, workers=processes, language=settings.language)
+    if processes > 1 and reference.nbytes >= 64 * 1024 * 1024:
+        log_debug(
+            f"Disabled multiprocessing result transfer for large frames: "
+            f"frame_bytes={reference.nbytes}, workers={processes}"
+        )
+        processes = 1
+        if progress_callback:
+            message = (
+                "Large frames: disabling multiprocessing to avoid sending full images between processes."
+                if settings.language == "en" else
+                "Velké snímky: vypínám multiprocessing, aby se neposílaly celé obrazy mezi procesy."
+            )
+            progress_callback(5, message)
     if progress_callback and processes > 1:
         if processes == requested_processes:
             progress_callback(5, f"CPU alignment procesy: {processes}")
@@ -7342,25 +7929,45 @@ def stack_folder_multiprocessing(folder: Path, settings: StackSettings, processe
     mosaic_records: List[Tuple[Path, np.ndarray, np.ndarray, Optional[np.ndarray]]] = []
     used_paths: List[Path] = []
 
-    # Chunksize 1 dává plynulejší progress bar; pro velmi mnoho snímků lze zvýšit.
-    with mp.Pool(processes=processes, initializer=init_process_single_image_mp, initargs=(worker_context,)) as pool:
-        for idx, item in enumerate(pool.imap(process_single_image_mp, tasks, chunksize=1)):
-            name = paths[idx].name
-            if item is None:
-                if progress_callback:
-                    progress_callback(10 + int((idx + 1) / total * 60), f"Vyřazuji bez platného star alignmentu ({idx + 1}/{total}): {name}")
-                continue
-            if getattr(settings, "mosaic_mode", False):
+    # Avoid serializing very large arrays through multiprocessing queues. On
+    # Windows that can fail with "Error sending result" even when RAM remains.
+    if progress_callback:
+        progress_callback(8, stack_progress_text(settings, "start_workers", processes=processes))
+    def aligned_items():
+        if processes > 1:
+            with mp.Pool(processes=processes, initializer=init_process_single_image_mp, initargs=(worker_context,)) as pool:
+                yield from pool.imap(process_single_image_mp, tasks, chunksize=1)
+        else:
+            init_process_single_image_mp(worker_context)
+            yield from map(process_single_image_mp, tasks)
+
+    for idx, item in enumerate(aligned_items()):
+        name = paths[idx].name
+        if item is None:
+            if progress_callback:
+                progress_callback(10 + int((idx + 1) / total * 60), f"Vyřazuji bez platného star alignmentu ({idx + 1}/{total}): {name}")
+            continue
+        cache_hit = False
+        if getattr(settings, "mosaic_mode", False):
+            if len(item) >= 5:
+                used_path, img, matrix, trail_mask, cache_hit = item
+            else:
                 used_path, img, matrix, trail_mask = item
-                mosaic_records.append((Path(used_path), img, matrix, trail_mask))
+            mosaic_records.append((Path(used_path), img, matrix, trail_mask))
+        else:
+            if len(item) >= 3:
+                used_path, warped, cache_hit = item
             else:
                 used_path, warped = item
-                aligned.append(warped)
-            used_paths.append(Path(used_path))
-            if progress_callback:
-                progress_callback(10 + int((idx + 1) / total * 60), f"Zarovnáno paralelně ({idx + 1}/{total}): {name}")
+            aligned.append(warped)
+        used_paths.append(Path(used_path))
         if progress_callback:
-            progress_callback(72, "Dokoncuji paralelni alignment...")
+            if cache_hit:
+                progress_callback(10 + int((idx + 1) / total * 60), stack_progress_text(settings, "alignment_loaded", index=idx + 1, total=total, name=name))
+            else:
+                progress_callback(10 + int((idx + 1) / total * 60), f"Zarovnáno paralelně ({idx + 1}/{total}): {name}")
+    if progress_callback:
+        progress_callback(72, "Dokoncuji paralelni alignment...")
 
     if getattr(settings, "mosaic_mode", False):
         aligned = warp_mosaic_records(mosaic_records, (h, w), progress_callback)
@@ -7372,7 +7979,7 @@ def stack_folder_multiprocessing(folder: Path, settings: StackSettings, processe
 
     if progress_callback:
         progress_callback(100, "Hotovo")
-    return np.clip(result, 0, 1)
+    return finalize_stack_array(result)
 
 
 
@@ -7401,11 +8008,20 @@ class ClickableImageLabel(QLabel):
         self._crop_start_pos = None
         self._crop_current_pos = None
         self._overlay_markers = []
+        self._overlay_labels = []
         self._overlay_image_size = (1, 1)
         self.setCursor(Qt.OpenHandCursor)
 
     def set_overlay_markers(self, markers, image_size):
         self._overlay_markers = list(markers or [])
+        self._overlay_image_size = (
+            max(1, int(image_size[0])),
+            max(1, int(image_size[1])),
+        )
+        self.update()
+
+    def set_overlay_labels(self, labels, image_size):
+        self._overlay_labels = list(labels or [])
         self._overlay_image_size = (
             max(1, int(image_size[0])),
             max(1, int(image_size[1])),
@@ -7559,7 +8175,7 @@ class ClickableImageLabel(QLabel):
     def paintEvent(self, event):
         super().paintEvent(event)
         pixmap = self.pixmap()
-        if self._overlay_markers and pixmap is not None and not pixmap.isNull():
+        if (self._overlay_markers or self._overlay_labels) and pixmap is not None and not pixmap.isNull():
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing, True)
             pw = float(pixmap.width())
@@ -7573,6 +8189,28 @@ class ClickableImageLabel(QLabel):
                 painter.setPen(QPen(QColor.fromRgbF(*color), 1.0))
                 painter.drawEllipse(center, max(7.0, outer_radius * marker_scale), max(7.0, outer_radius * marker_scale))
                 painter.drawEllipse(center, max(3.5, inner_radius * marker_scale), max(3.5, inner_radius * marker_scale))
+            if self._overlay_labels:
+                font = painter.font()
+                font.setPointSize(max(9, min(13, int(round(10 * marker_scale)))))
+                font.setBold(True)
+                painter.setFont(font)
+                metrics = painter.fontMetrics()
+                for nx, ny, text, color in self._overlay_labels:
+                    x = ox + float(nx) * pw
+                    y = oy + float(ny) * ph
+                    label = str(text)
+                    text_w = metrics.horizontalAdvance(label)
+                    text_h = metrics.height()
+                    text_x = min(max(4.0, x + 9.0), max(4.0, ox + pw - text_w - 8.0))
+                    text_y = min(max(oy + text_h + 4.0, y - 8.0), max(oy + text_h + 4.0, oy + ph - 4.0))
+                    label_color = QColor.fromRgbF(*color)
+                    painter.setPen(QPen(label_color, 1.4))
+                    painter.drawLine(QPointF(x - 6.0, y), QPointF(x + 6.0, y))
+                    painter.drawLine(QPointF(x, y - 6.0), QPointF(x, y + 6.0))
+                    painter.setPen(QPen(QColor(0, 0, 0, 210), 3.0))
+                    painter.drawText(QPointF(text_x + 1.0, text_y + 1.0), label)
+                    painter.setPen(QPen(label_color, 1.0))
+                    painter.drawText(QPointF(text_x, text_y), label)
 
         if self._crop_selection_mode and self._crop_start_pos is not None and self._crop_current_pos is not None:
             rect = QRectF(self._crop_start_pos, self._crop_current_pos).normalized()
@@ -8122,6 +8760,20 @@ class StackWorker(QThread):
 
     def run(self):
         try:
+            if getattr(self.settings, "engine", "classic") == "fast":
+                reason = fast_engine_unsupported_reason(self.settings)
+                if reason is None:
+                    try:
+                        result = stack_folder_fast_engine(self.folder, self.settings, self._progress)
+                        self.finished.emit(result)
+                        return
+                    except FastEngineFallback as exc:
+                        reason = str(exc)
+                cz = getattr(self.settings, "language", "cz") != "en"
+                message = (f"Fast Engine nelze použít: {reason} — skládám klasicky" if cz
+                           else f"Fast Engine cannot be used: {reason} — stacking with the classic engine")
+                log_debug(message)
+                self.progress.emit(0, message)
             if self.use_multiprocessing and self.processes > 1:
                 result = stack_folder_multiprocessing(
                     self.folder,
@@ -8134,6 +8786,14 @@ class StackWorker(QThread):
             self.finished.emit(result)
         except ProcessingCancelled:
             self.cancelled.emit()
+        except MemoryError as exc:
+            message = str(exc) or (
+                "Insufficient memory; reduce the frame count or resolution."
+                if getattr(self.settings, "language", "cz") == "en" else
+                "Nedostatek paměti; snižte počet snímků nebo rozlišení."
+            )
+            log_debug(f"Stack stopped after MemoryError: {message}")
+            self.failed.emit(message)
         except Exception as exc:
             message = str(exc)
             if getattr(self.settings, "language", "cz") == "en":
@@ -8202,6 +8862,2077 @@ class UpdateCheckWorker(QThread):
             )
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+@dataclass(frozen=True)
+class PlateCatalogObject:
+    name: str
+    catalog: str
+    ra_deg: float
+    dec_deg: float
+    object_type: str = ""
+    magnitude: Optional[float] = None
+
+
+def load_plate_object_catalog() -> List[PlateCatalogObject]:
+    path = bundled_file_path("catalogs/messier_ngc.csv")
+    if path is None:
+        return []
+    objects: List[PlateCatalogObject] = []
+    try:
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                try:
+                    name = str(row.get("name") or "").strip()
+                    catalog = str(row.get("catalog") or "").strip()
+                    ra_deg = float(str(row.get("ra_deg") or "").strip())
+                    dec_deg = float(str(row.get("dec_deg") or "").strip())
+                    magnitude_text = str(row.get("mag") or "").strip()
+                    magnitude = float(magnitude_text) if magnitude_text else None
+                    if name:
+                        objects.append(
+                            PlateCatalogObject(
+                                name=name,
+                                catalog=catalog,
+                                ra_deg=ra_deg % 360.0,
+                                dec_deg=dec_deg,
+                                object_type=str(row.get("type") or "").strip(),
+                                magnitude=magnitude,
+                            )
+                        )
+                except Exception:
+                    continue
+    except Exception as exc:
+        log_debug(f"Plate catalog load failed: {exc}")
+    return objects
+
+
+def _angle_delta_deg(value: float, center: float) -> float:
+    return ((float(value) - float(center) + 180.0) % 360.0) - 180.0
+
+
+def _solution_float(result: Dict[str, Any], *keys: str) -> Optional[float]:
+    for key in keys:
+        value = result.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except Exception:
+            continue
+    return None
+
+
+def qsettings_text(settings: QSettings, key: str, default: str = "") -> str:
+    value = settings.value(key, default)
+    if value is None:
+        return str(default)
+    return str(value)
+
+
+def qsettings_float(settings: QSettings, key: str, default: float) -> float:
+    try:
+        return float(settings.value(key, default))
+    except Exception:
+        return float(default)
+
+
+def qsettings_int(settings: QSettings, key: str, default: int) -> int:
+    try:
+        return int(float(settings.value(key, default)))
+    except Exception:
+        return int(default)
+
+
+def qsettings_bool(settings: QSettings, key: str, default: bool) -> bool:
+    value = settings.value(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return bool(default)
+
+
+def plate_solution_fov_width(result: Dict[str, Any], image_shape: Tuple[int, int]) -> Optional[float]:
+    h, w = int(image_shape[0]), int(image_shape[1])
+    if h <= 0 or w <= 0:
+        return None
+    backend = str(result.get("_auto_backend") or result.get("_solver_backend") or "").lower()
+    solved_fov = result.get("SolvedFOV")
+    if solved_fov is not None:
+        try:
+            long_fov, short_fov = float(solved_fov[0]), float(solved_fov[1])
+            return long_fov if w >= h else short_fov
+        except Exception:
+            pass
+    fov = _solution_float(result, "FOV", "fov")
+    if fov is not None:
+        # Tetra3/CEDAR return the horizontal FOV. ASTAP stores solved FOV above.
+        return fov
+    if backend == "astap":
+        return None
+    return None
+
+
+def project_catalog_object_to_image(
+    obj: PlateCatalogObject,
+    result: Dict[str, Any],
+    image_shape: Tuple[int, int],
+) -> Optional[Tuple[float, float]]:
+    ra = _solution_float(result, "RA", "ra")
+    dec = _solution_float(result, "Dec", "DEC", "dec")
+    if ra is None or dec is None:
+        return None
+    h, w = int(image_shape[0]), int(image_shape[1])
+    fov_width = plate_solution_fov_width(result, (h, w))
+    if fov_width is None or fov_width <= 0 or h <= 0 or w <= 0:
+        return None
+    rotation_matrix = result.get("rotation_matrix")
+    if rotation_matrix is not None:
+        try:
+            rotation = np.asarray(rotation_matrix, dtype=np.float64)
+            if rotation.shape == (3, 3):
+                ra_rad = math.radians(float(obj.ra_deg))
+                dec_rad = math.radians(float(obj.dec_deg))
+                celestial = np.array(
+                    [
+                        math.cos(ra_rad) * math.cos(dec_rad),
+                        math.sin(ra_rad) * math.cos(dec_rad),
+                        math.sin(dec_rad),
+                    ],
+                    dtype=np.float64,
+                )
+                derotated = rotation @ celestial
+                if derotated[0] <= 0:
+                    return None
+                scale_factor = -float(w) / 2.0 / math.tan(math.radians(float(fov_width)) / 2.0)
+                y = scale_factor * derotated[2] / derotated[0] + float(h) / 2.0
+                x = scale_factor * derotated[1] / derotated[0] + float(w) / 2.0
+                margin = 18.0
+                if -margin <= x <= float(w) - 1.0 + margin and -margin <= y <= float(h) - 1.0 + margin:
+                    return x, y
+                return None
+        except Exception:
+            pass
+    scale_deg_per_px = float(fov_width) / float(w)
+    dra = _angle_delta_deg(obj.ra_deg, ra) * math.cos(math.radians(dec))
+    ddec = float(obj.dec_deg) - float(dec)
+    if abs(dra) > fov_width or abs(ddec) > fov_width:
+        return None
+    dx = dra / scale_deg_per_px
+    dy = ddec / scale_deg_per_px
+    roll = _solution_float(result, "_annotation_roll", "Roll", "ROLL", "roll") or 0.0
+    theta = math.radians(roll)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    # Roll is "celestial north relative to image up"; east is 90 degrees clockwise from north.
+    x_offset = -dx * cos_t - dy * sin_t
+    y_offset = dx * sin_t - dy * cos_t
+    x = (float(w) - 1.0) * 0.5 + x_offset
+    y = (float(h) - 1.0) * 0.5 + y_offset
+    margin = 18.0
+    if -margin <= x <= float(w) - 1.0 + margin and -margin <= y <= float(h) - 1.0 + margin:
+        return x, y
+    return None
+
+
+class PlateSolveWorker(QThread):
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self,
+        image: np.ndarray,
+        fov_estimate_deg: float,
+        fov_max_error_deg: float,
+        database_path: str,
+        max_edge: int,
+        match_radius: float,
+        pattern_stars: int,
+        detection_sigma: float,
+        max_returned: int,
+        sweep_enabled: bool,
+        sweep_min_deg: float,
+        sweep_max_deg: float,
+        sweep_step_deg: float,
+    ):
+        super().__init__()
+        self.image = np.asarray(image)
+        self.fov_estimate_deg = float(fov_estimate_deg)
+        self.fov_max_error_deg = float(fov_max_error_deg)
+        self.database_path = str(database_path or "").strip()
+        self.max_edge = int(max(300, max_edge))
+        self.match_radius = float(match_radius)
+        self.pattern_stars = int(max(4, pattern_stars))
+        self.detection_sigma = float(max(0.1, detection_sigma))
+        self.max_returned = int(max(0, max_returned))
+        self.sweep_enabled = bool(sweep_enabled)
+        self.sweep_min_deg = float(sweep_min_deg)
+        self.sweep_max_deg = float(sweep_max_deg)
+        self.sweep_step_deg = float(max(0.01, sweep_step_deg))
+
+    @staticmethod
+    def _image_for_tetra3(image: np.ndarray, max_edge: int) -> Image.Image:
+        arr = np.asarray(image, dtype=np.float32)
+        if arr.ndim == 3:
+            channels = np.nan_to_num(arr[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
+            arr = np.max(channels, axis=2)
+        if arr.ndim != 2:
+            raise ValueError("Plate solving needs a 2D or RGB image.")
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        arr = make_display_preview_base(arr)
+        h, w = arr.shape[:2]
+        edge = max(h, w)
+        if edge > max_edge:
+            scale = float(max_edge) / float(edge)
+            arr = cv2.resize(
+                arr,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        return Image.fromarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8), mode="L")
+
+    def _solver_label(self) -> str:
+        return "CEDAR" if self.__class__.__name__.lower().startswith("cedar") else "Tetra3"
+
+    @staticmethod
+    def _create_solver(tetra3_module: Any, database_path: str) -> Tuple[Any, str]:
+        solver_cls = getattr(tetra3_module, "Tetra3", None)
+        if solver_cls is None:
+            raise RuntimeError("The installed tetra3 package does not expose Tetra3.")
+        if database_path:
+            return solver_cls(load_database=database_path), database_path
+        try:
+            return solver_cls(load_database="default_database"), "default_database"
+        except Exception:
+            return solver_cls(), "Tetra3 package default"
+
+    def _load_solver_module(self) -> Any:
+        try:
+            import tetra3 as tetra3_module
+        except Exception as exc:
+            raise RuntimeError(
+                "Tetra3 is not installed in this Python environment.\n\n"
+                "Install it with:\npython -m pip install \"git+https://github.com/esa/tetra3.git\""
+            ) from exc
+        return tetra3_module
+
+    @staticmethod
+    def _plain_value(value: Any) -> Any:
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        return value
+
+    @classmethod
+    def _database_properties(cls, solver: Any) -> Dict[str, Any]:
+        props = getattr(solver, "database_properties", {}) or {}
+        return {str(key): cls._plain_value(value) for key, value in dict(props).items()}
+
+    @staticmethod
+    def _extract_centroids(tetra3_module: Any, image: Image.Image, extraction_kwargs: Dict[str, Any]) -> np.ndarray:
+        extractor = getattr(tetra3_module, "get_centroids_from_image", None)
+        if extractor is None:
+            raise RuntimeError("The installed tetra3 package does not expose get_centroids_from_image().")
+        centroids = extractor(image, **extraction_kwargs)
+        if isinstance(centroids, tuple):
+            centroids = centroids[0]
+        return np.asarray(centroids)
+
+    @staticmethod
+    def _is_solution(result: Dict[str, Any]) -> bool:
+        return (
+            result.get("RA") is not None
+            and result.get("Dec") is not None
+            and result.get("FOV") is not None
+        )
+
+    @staticmethod
+    def _sweep_values(start: float, stop: float, step: float) -> List[float]:
+        lo = min(float(start), float(stop))
+        hi = max(float(start), float(stop))
+        step = max(0.01, abs(float(step)))
+        values: List[float] = []
+        value = lo
+        while value <= hi + step * 0.25:
+            values.append(round(value, 6))
+            value += step
+        if values and values[-1] < hi:
+            values.append(round(hi, 6))
+        return values
+
+    @staticmethod
+    def _call_solve_centroids(
+        solver: Any,
+        centroids: np.ndarray,
+        image_shape: Tuple[int, int],
+        fov: float,
+        fov_error: float,
+        match_radius: float,
+        pattern_stars: int,
+    ) -> Dict[str, Any]:
+        solve = getattr(solver, "solve_from_centroids", None)
+        if solve is None:
+            raise RuntimeError("Tetra3 solver does not expose solve_from_centroids().")
+        signature = inspect.signature(solve)
+        supported = set(signature.parameters.keys())
+        kwargs: Dict[str, Any] = {}
+        if "fov_estimate" in supported:
+            kwargs["fov_estimate"] = fov
+        if "fov_max_error" in supported:
+            kwargs["fov_max_error"] = fov_error
+        if "match_radius" in supported:
+            kwargs["match_radius"] = match_radius
+        if "pattern_checking_stars" in supported:
+            kwargs["pattern_checking_stars"] = pattern_stars
+        if "return_matches" in supported:
+            kwargs["return_matches"] = True
+        if "return_rotation_matrix" in supported:
+            kwargs["return_rotation_matrix"] = True
+        result = solve(centroids, image_shape, **kwargs)
+        if result is None:
+            return {}
+        if isinstance(result, dict):
+            return result
+        return {"result": result}
+
+    def run(self):
+        try:
+            label = self._solver_label()
+            self.progress.emit(f"{label}: loading solver module...")
+            tetra3_module = self._load_solver_module()
+            if not hasattr(np, "math"):
+                # Tetra3 currently calls np.math.factorial; NumPy 2.x no longer exposes np.math.
+                np.math = math  # type: ignore[attr-defined]
+            source_shape = tuple(int(v) for v in np.asarray(self.image).shape[:2])
+            self.progress.emit(f"{label}: preparing mono solver image...")
+            prepared = self._image_for_tetra3(self.image, self.max_edge)
+            prepared_shape = (int(prepared.height), int(prepared.width))
+            source_h, source_w = source_shape
+            short_edge = max(1, min(source_h, source_w))
+            long_edge = max(source_h, source_w)
+            fov_aspect_ratio = float(long_edge) / float(short_edge)
+            self.progress.emit(f"{label}: loading database...")
+            solver, db_source = self._create_solver(tetra3_module, self.database_path)
+            extraction_kwargs = {
+                "sigma": self.detection_sigma,
+                "max_returned": self.max_returned or None,
+                "max_axis_ratio": 2.5,
+                "min_area": 3,
+                "max_area": 300,
+            }
+            db_props = self._database_properties(solver)
+            self.progress.emit(f"{label}: detecting stars...")
+            extract_started = time.perf_counter()
+            centroids = self._extract_centroids(tetra3_module, prepared, extraction_kwargs)
+            extract_ms = (time.perf_counter() - extract_started) * 1000.0
+            centroid_count = int(len(centroids))
+            started = time.perf_counter()
+            attempts: List[Dict[str, Any]] = []
+            result: Dict[str, Any] = {}
+            if self.sweep_enabled:
+                sweep_values = self._sweep_values(self.sweep_min_deg, self.sweep_max_deg, self.sweep_step_deg)
+                for attempt_index, fov_value in enumerate(sweep_values):
+                    self.progress.emit(
+                        f"{label}: solving FOV {fov_value:.3f} deg ({attempt_index + 1}/{len(sweep_values)})..."
+                    )
+                    attempt_started = time.perf_counter()
+                    attempt_result = self._call_solve_centroids(
+                        solver,
+                        centroids,
+                        prepared_shape,
+                        fov_value,
+                        self.fov_max_error_deg,
+                        self.match_radius,
+                        self.pattern_stars,
+                    )
+                    attempt_seconds = time.perf_counter() - attempt_started
+                    attempts.append(
+                        {
+                            "fov_short_side": fov_value,
+                            "fov_estimate": fov_value,
+                            "seconds": attempt_seconds,
+                            "solved": self._is_solution(attempt_result),
+                            "RA": attempt_result.get("RA"),
+                            "Dec": attempt_result.get("Dec"),
+                            "FOV": attempt_result.get("FOV"),
+                            "Matches": attempt_result.get("Matches"),
+                            "Prob": attempt_result.get("Prob"),
+                        }
+                    )
+                    result = attempt_result
+                    if self._is_solution(attempt_result):
+                        result["_sweep_success_fov_short_side"] = fov_value
+                        result["_sweep_success_fov_estimate"] = fov_value
+                        self.progress.emit(f"{label}: solution found.")
+                        break
+                if not self._is_solution(result):
+                    self.progress.emit(f"{label}: no solution.")
+            else:
+                self.progress.emit(f"{label}: solving FOV {self.fov_estimate_deg:.3f} deg...")
+                result = self._call_solve_centroids(
+                    solver,
+                    centroids,
+                    prepared_shape,
+                    self.fov_estimate_deg,
+                    self.fov_max_error_deg,
+                    self.match_radius,
+                    self.pattern_stars,
+                )
+                if self._is_solution(result):
+                    self.progress.emit(f"{label}: solution found.")
+                else:
+                    self.progress.emit(f"{label}: no solution.")
+            result["_solve_seconds"] = time.perf_counter() - started
+            result["_image_shape"] = prepared_shape
+            result["_source_image_shape"] = source_shape
+            result["_centroids"] = centroid_count
+            result["T_extract"] = result.get("T_extract", extract_ms)
+            result["_database_properties"] = db_props
+            result["_database_source"] = db_source
+            result["_fov_short_side_estimate"] = self.fov_estimate_deg
+            result["_fov_short_side_tolerance"] = self.fov_max_error_deg
+            result["_fov_aspect_ratio"] = fov_aspect_ratio
+            result["_fov_estimate"] = self.fov_estimate_deg
+            result["_fov_tolerance"] = self.fov_max_error_deg
+            result["_sweep_enabled"] = self.sweep_enabled
+            result["_sweep_range"] = [self.sweep_min_deg, self.sweep_max_deg, self.sweep_step_deg]
+            result["_sweep_attempts"] = attempts
+            self.finished_ok.emit(result)
+        except Exception as exc:
+            self.failed.emit(str(exc) + "\n\n" + traceback.format_exc())
+
+
+class CedarPlateSolveWorker(PlateSolveWorker):
+    def __init__(
+        self,
+        image: np.ndarray,
+        fov_estimate_deg: float,
+        fov_max_error_deg: float,
+        database_path: str,
+        max_edge: int,
+        match_radius: float,
+        pattern_stars: int,
+        detection_sigma: float,
+        max_returned: int,
+        sweep_enabled: bool,
+        sweep_min_deg: float,
+        sweep_max_deg: float,
+        sweep_step_deg: float,
+        cedar_path: str,
+    ):
+        super().__init__(
+            image,
+            fov_estimate_deg,
+            fov_max_error_deg,
+            database_path,
+            max_edge,
+            match_radius,
+            pattern_stars,
+            detection_sigma,
+            max_returned,
+            sweep_enabled,
+            sweep_min_deg,
+            sweep_max_deg,
+            sweep_step_deg,
+        )
+        self.cedar_path = str(cedar_path or "").strip()
+        self._cedar_restore_path: Optional[List[str]] = None
+        self._cedar_restore_modules: Optional[Dict[str, Any]] = None
+
+    @staticmethod
+    def _cedar_module_candidates(root: Path) -> List[Tuple[Path, Optional[Path]]]:
+        root = root.expanduser()
+        candidates: List[Tuple[Path, Optional[Path]]] = []
+        if root.is_file():
+            candidates.append((root, None))
+            return candidates
+        for package_dir in (root / "tetra3", root / "cedar_solve" / "tetra3", root):
+            init_file = package_dir / "__init__.py"
+            if init_file.exists():
+                candidates.append((init_file, package_dir))
+            module_file = package_dir / "tetra3.py"
+            if module_file.exists():
+                candidates.append((module_file, None))
+        return candidates
+
+    @staticmethod
+    def _cedar_package_parent(root: Path) -> Optional[Path]:
+        root = root.expanduser().resolve()
+        if root.is_file():
+            return root.parent.parent if root.parent.name == "tetra3" else None
+        if root.name == "tetra3" and (root / "__init__.py").exists():
+            return root.parent
+        if (root / "tetra3" / "__init__.py").exists():
+            return root
+        return None
+
+    @staticmethod
+    def _load_module_from_file(module_file: Path, package_dir: Optional[Path]) -> Any:
+        alias = "astro_stacker_cedar_tetra3"
+        for name in list(sys.modules.keys()):
+            if name == alias or name.startswith(alias + "."):
+                sys.modules.pop(name, None)
+        if package_dir is not None:
+            spec = importlib.util.spec_from_file_location(
+                alias,
+                str(module_file),
+                submodule_search_locations=[str(package_dir)],
+            )
+        else:
+            spec = importlib.util.spec_from_file_location(alias, str(module_file))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Cannot load CEDAR module from {module_file}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[alias] = module
+        spec.loader.exec_module(module)
+        if not hasattr(module, "Tetra3") and package_dir is not None:
+            try:
+                module = importlib.import_module(f"{alias}.tetra3")
+            except Exception:
+                pass
+        return module
+
+    def _activate_cedar_imports(self, package_parent: Path):
+        self._cedar_restore_path = list(sys.path)
+        self._cedar_restore_modules = {
+            name: module
+            for name, module in sys.modules.items()
+            if name == "tetra3" or name.startswith("tetra3.")
+        }
+        for name in list(sys.modules.keys()):
+            if name == "tetra3" or name.startswith("tetra3."):
+                sys.modules.pop(name, None)
+        parent_text = str(package_parent)
+        sys.path = [parent_text] + [p for p in sys.path if p != parent_text]
+
+    def _restore_cedar_imports(self):
+        if self._cedar_restore_path is not None:
+            sys.path = self._cedar_restore_path
+            self._cedar_restore_path = None
+        if self._cedar_restore_modules is not None:
+            for name in list(sys.modules.keys()):
+                if name == "tetra3" or name.startswith("tetra3."):
+                    sys.modules.pop(name, None)
+            sys.modules.update(self._cedar_restore_modules)
+            self._cedar_restore_modules = None
+
+    def _load_solver_module(self) -> Any:
+        if self.cedar_path:
+            root = Path(self.cedar_path)
+            package_parent = self._cedar_package_parent(root)
+            if package_parent is None:
+                raise RuntimeError(
+                    "CEDAR path does not contain a tetra3 package/module.\n\n"
+                    "Select the cedar-solve repository folder, or the tetra3 folder inside it."
+                )
+            self._activate_cedar_imports(package_parent)
+            try:
+                import tetra3 as tetra3_module
+            except Exception as exc:
+                raise RuntimeError(f"Could not load CEDAR from {root}: {exc}") from exc
+            return tetra3_module
+        try:
+            import tetra3 as tetra3_module
+        except Exception as exc:
+            raise RuntimeError(
+                "CEDAR/Tetra3 module was not found.\n\n"
+                "For CEDAR, clone https://github.com/smroid/cedar-solve and select that folder here, "
+                "or run the application with cedar-solve on PYTHONPATH."
+            ) from exc
+        return tetra3_module
+
+    def run(self):
+        try:
+            super().run()
+        finally:
+            self._restore_cedar_imports()
+
+    @staticmethod
+    def _create_solver(tetra3_module: Any, database_path: str) -> Tuple[Any, str]:
+        solver_cls = getattr(tetra3_module, "Tetra3", None)
+        if solver_cls is None:
+            raise RuntimeError("The selected CEDAR/Tetra3 module does not expose Tetra3.")
+        if database_path:
+            return solver_cls(load_database=database_path), database_path
+        try:
+            return solver_cls(load_database="default_database"), "CEDAR default_database"
+        except Exception:
+            return solver_cls(), "CEDAR/Tetra3 package default"
+
+
+class PlateSolveDialog(QDialog):
+    def __init__(self, main_window: "AstroStackerWindow"):
+        super().__init__(main_window)
+        self.main_window = main_window
+        self.worker: Optional[PlateSolveWorker] = None
+        self.setWindowTitle("Plate Solve - Tetra3")
+        self.resize(560, 520)
+
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Experimental offline plate solving with ESA Tetra3. Enter FOV for the short image side."
+            if main_window.language == "en"
+            else "Experimentální offline plate solving pomocí ESA Tetra3. Zadej FOV kratší strany obrazu."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        self.database_edit = QLineEdit("")
+        self.database_edit.setPlaceholderText(
+            "Optional .npz database path; empty = Tetra3 default database"
+            if main_window.language == "en"
+            else "Volitelná cesta k .npz databázi; prázdné = výchozí databáze Tetra3"
+        )
+        db_row = QHBoxLayout()
+        db_row.addWidget(self.database_edit, 1)
+        self.database_browse_btn = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        self.database_browse_btn.clicked.connect(self.browse_database)
+        db_row.addWidget(self.database_browse_btn)
+        form.addRow("Database" if main_window.language == "en" else "Databáze", db_row)
+
+        self.fov_spin = QDoubleSpinBox()
+        self.fov_spin.setRange(0.1, 120.0)
+        self.fov_spin.setDecimals(3)
+        self.fov_spin.setSingleStep(0.25)
+        self.fov_spin.setValue(8.0)
+        self.fov_spin.setSuffix(" deg")
+        form.addRow("FOV short side" if main_window.language == "en" else "FOV kratší strana", self.fov_spin)
+
+        self.fov_error_spin = QDoubleSpinBox()
+        self.fov_error_spin.setRange(0.01, 60.0)
+        self.fov_error_spin.setDecimals(3)
+        self.fov_error_spin.setSingleStep(0.25)
+        self.fov_error_spin.setValue(3.0)
+        self.fov_error_spin.setSuffix(" deg")
+        form.addRow("FOV tolerance short side" if main_window.language == "en" else "Tolerance FOV kratší strany", self.fov_error_spin)
+
+        self.sweep_check = QCheckBox("Auto FOV sweep" if main_window.language == "en" else "Automaticky projít FOV")
+        self.sweep_check.setChecked(True)
+        form.addRow("", self.sweep_check)
+
+        self.sweep_min_spin = QDoubleSpinBox()
+        self.sweep_min_spin.setRange(0.1, 120.0)
+        self.sweep_min_spin.setDecimals(3)
+        self.sweep_min_spin.setSingleStep(0.25)
+        self.sweep_min_spin.setValue(1.5)
+        self.sweep_min_spin.setSuffix(" deg")
+        form.addRow("Sweep min short FOV" if main_window.language == "en" else "Sweep min FOV kratší strany", self.sweep_min_spin)
+
+        self.sweep_max_spin = QDoubleSpinBox()
+        self.sweep_max_spin.setRange(0.1, 120.0)
+        self.sweep_max_spin.setDecimals(3)
+        self.sweep_max_spin.setSingleStep(0.25)
+        self.sweep_max_spin.setValue(3.0)
+        self.sweep_max_spin.setSuffix(" deg")
+        form.addRow("Sweep max short FOV" if main_window.language == "en" else "Sweep max FOV kratší strany", self.sweep_max_spin)
+
+        self.sweep_step_spin = QDoubleSpinBox()
+        self.sweep_step_spin.setRange(0.01, 10.0)
+        self.sweep_step_spin.setDecimals(3)
+        self.sweep_step_spin.setSingleStep(0.05)
+        self.sweep_step_spin.setValue(0.25)
+        self.sweep_step_spin.setSuffix(" deg")
+        form.addRow("Sweep step" if main_window.language == "en" else "Krok sweep", self.sweep_step_spin)
+
+        self.max_edge_spin = QSpinBox()
+        self.max_edge_spin.setRange(500, 8000)
+        self.max_edge_spin.setSingleStep(250)
+        self.max_edge_spin.setValue(2400)
+        self.max_edge_spin.setSuffix(" px")
+        form.addRow("Solver image edge" if main_window.language == "en" else "Hrana obrazu pro solver", self.max_edge_spin)
+
+        self.match_radius_spin = QDoubleSpinBox()
+        self.match_radius_spin.setRange(0.0001, 0.2)
+        self.match_radius_spin.setDecimals(4)
+        self.match_radius_spin.setSingleStep(0.0025)
+        self.match_radius_spin.setValue(0.01)
+        form.addRow("Match radius" if main_window.language == "en" else "Poloměr shody", self.match_radius_spin)
+
+        self.pattern_stars_spin = QSpinBox()
+        self.pattern_stars_spin.setRange(4, 12)
+        self.pattern_stars_spin.setValue(8)
+        form.addRow("Pattern stars" if main_window.language == "en" else "Hvězdy pro vzor", self.pattern_stars_spin)
+
+        self.detection_sigma_spin = QDoubleSpinBox()
+        self.detection_sigma_spin.setRange(0.5, 8.0)
+        self.detection_sigma_spin.setDecimals(2)
+        self.detection_sigma_spin.setSingleStep(0.25)
+        self.detection_sigma_spin.setValue(2.0)
+        form.addRow("Detection sigma" if main_window.language == "en" else "Sigma detekce", self.detection_sigma_spin)
+
+        self.max_returned_spin = QSpinBox()
+        self.max_returned_spin.setRange(0, 500)
+        self.max_returned_spin.setValue(80)
+        self.max_returned_spin.setSpecialValueText("auto")
+        form.addRow("Max stars" if main_window.language == "en" else "Max. hvězd", self.max_returned_spin)
+
+        layout.addLayout(form)
+
+        self.solve_btn = QPushButton("Solve current image" if main_window.language == "en" else "Vyřešit aktuální snímek")
+        self.solve_btn.clicked.connect(self.start_solve)
+        layout.addWidget(self.solve_btn)
+
+        self.output = QTextBrowser()
+        self.output.setOpenExternalLinks(True)
+        self.output.setText(
+            "Open or stack an image, enter approximate short-side FOV, then run Solve.\n"
+            "For wide-field tests the bundled/default Tetra3 database may be enough. "
+            "For smaller FOV you will probably need a custom Tetra3 database."
+            if main_window.language == "en"
+            else "Otevři nebo slož snímek, zadej přibližné FOV kratší strany a spusť řešení.\n"
+            "Pro široké pole může stačit výchozí databáze Tetra3. "
+            "Pro menší zorné pole bude pravděpodobně potřeba vlastní databáze Tetra3."
+        )
+        layout.addWidget(self.output, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._progress_lines: List[str] = []
+        self._result_visible = False
+        if self.__class__ is PlateSolveDialog:
+            self.load_dialog_settings()
+
+    def settings_prefix(self) -> str:
+        return "plate/tetra3"
+
+    def load_dialog_settings(self):
+        settings = self.main_window.settings_store
+        prefix = self.settings_prefix()
+        self.database_edit.setText(qsettings_text(settings, f"{prefix}/database", self.database_edit.text()))
+        self.fov_spin.setValue(qsettings_float(settings, f"{prefix}/fov", self.fov_spin.value()))
+        self.fov_error_spin.setValue(qsettings_float(settings, f"{prefix}/fov_error", self.fov_error_spin.value()))
+        self.sweep_check.setChecked(qsettings_bool(settings, f"{prefix}/sweep_enabled", self.sweep_check.isChecked()))
+        self.sweep_min_spin.setValue(qsettings_float(settings, f"{prefix}/sweep_min", self.sweep_min_spin.value()))
+        self.sweep_max_spin.setValue(qsettings_float(settings, f"{prefix}/sweep_max", self.sweep_max_spin.value()))
+        self.sweep_step_spin.setValue(qsettings_float(settings, f"{prefix}/sweep_step", self.sweep_step_spin.value()))
+        self.max_edge_spin.setValue(qsettings_int(settings, f"{prefix}/max_edge", self.max_edge_spin.value()))
+        self.match_radius_spin.setValue(qsettings_float(settings, f"{prefix}/match_radius", self.match_radius_spin.value()))
+        self.pattern_stars_spin.setValue(qsettings_int(settings, f"{prefix}/pattern_stars", self.pattern_stars_spin.value()))
+        self.detection_sigma_spin.setValue(qsettings_float(settings, f"{prefix}/detection_sigma", self.detection_sigma_spin.value()))
+        self.max_returned_spin.setValue(qsettings_int(settings, f"{prefix}/max_returned", self.max_returned_spin.value()))
+
+    def save_dialog_settings(self):
+        settings = self.main_window.settings_store
+        prefix = self.settings_prefix()
+        settings.setValue(f"{prefix}/database", self.database_edit.text())
+        settings.setValue(f"{prefix}/fov", self.fov_spin.value())
+        settings.setValue(f"{prefix}/fov_error", self.fov_error_spin.value())
+        settings.setValue(f"{prefix}/sweep_enabled", self.sweep_check.isChecked())
+        settings.setValue(f"{prefix}/sweep_min", self.sweep_min_spin.value())
+        settings.setValue(f"{prefix}/sweep_max", self.sweep_max_spin.value())
+        settings.setValue(f"{prefix}/sweep_step", self.sweep_step_spin.value())
+        settings.setValue(f"{prefix}/max_edge", self.max_edge_spin.value())
+        settings.setValue(f"{prefix}/match_radius", self.match_radius_spin.value())
+        settings.setValue(f"{prefix}/pattern_stars", self.pattern_stars_spin.value())
+        settings.setValue(f"{prefix}/detection_sigma", self.detection_sigma_spin.value())
+        settings.setValue(f"{prefix}/max_returned", self.max_returned_spin.value())
+
+    def reject(self):
+        self.save_dialog_settings()
+        super().reject()
+
+    def closeEvent(self, event):
+        self.save_dialog_settings()
+        super().closeEvent(event)
+
+    def browse_database(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Tetra3 database" if self.main_window.language == "en" else "Vybrat Tetra3 databázi",
+            "",
+            "Tetra3 database (*.npz);;All files (*)",
+        )
+        if filename:
+            self.database_edit.setText(filename)
+            self.save_dialog_settings()
+
+    @staticmethod
+    def _value(result: Dict[str, Any], *names: str) -> Any:
+        lowered = {str(k).lower(): v for k, v in result.items()}
+        for name in names:
+            if name in result:
+                return result[name]
+            key = name.lower()
+            if key in lowered:
+                return lowered[key]
+        return None
+
+    @staticmethod
+    def _float_or_none(value: Any) -> Optional[float]:
+        try:
+            if value is None:
+                return None
+            return float(value)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _format_ra_hms(ra_deg: float) -> str:
+        total_seconds = (float(ra_deg) % 360.0) / 15.0 * 3600.0
+        hours = int(total_seconds // 3600)
+        minutes = int((total_seconds - hours * 3600) // 60)
+        seconds = total_seconds - hours * 3600 - minutes * 60
+        return f"{hours:02d}h {minutes:02d}m {seconds:05.2f}s"
+
+    @staticmethod
+    def _format_dec_dms(dec_deg: float) -> str:
+        sign = "+" if float(dec_deg) >= 0 else "-"
+        total_seconds = abs(float(dec_deg)) * 3600.0
+        degrees = int(total_seconds // 3600)
+        minutes = int((total_seconds - degrees * 3600) // 60)
+        seconds = total_seconds - degrees * 3600 - minutes * 60
+        return f"{sign}{degrees:02d}° {minutes:02d}′ {seconds:05.2f}″"
+
+    def start_solve(self):
+        source = self.main_window.current_plate_solve_source()
+        if source is None:
+            QMessageBox.information(
+                self,
+                "Plate Solve",
+                "Open or stack an image first." if self.main_window.language == "en" else "Nejdříve otevři nebo slož snímek.",
+            )
+            return
+        self.save_dialog_settings()
+        self.solve_btn.setEnabled(False)
+        self._progress_lines = ["Solving..." if self.main_window.language == "en" else "Probíhá řešení..."]
+        self.output.setPlainText("\n".join(self._progress_lines))
+        self.worker = PlateSolveWorker(
+            source,
+            self.fov_spin.value(),
+            self.fov_error_spin.value(),
+            self.database_edit.text(),
+            self.max_edge_spin.value(),
+            self.match_radius_spin.value(),
+            self.pattern_stars_spin.value(),
+            self.detection_sigma_spin.value(),
+            self.max_returned_spin.value(),
+            self.sweep_check.isChecked(),
+            self.sweep_min_spin.value(),
+            self.sweep_max_spin.value(),
+            self.sweep_step_spin.value(),
+        )
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished_ok.connect(self.on_solved)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(lambda: self.solve_btn.setEnabled(True))
+        self.worker.start()
+
+    def on_progress(self, message: str):
+        if not hasattr(self, "_progress_lines"):
+            self._progress_lines = []
+        self._progress_lines.append(str(message))
+        self.output.setPlainText("\n".join(self._progress_lines[-120:]))
+
+    def on_solved(self, result: Dict[str, Any]):
+        backend = "CEDAR" if self.__class__.__name__.startswith("Cedar") else "Tetra3"
+        self.main_window.set_plate_solve_result(result, backend)
+        self.output.setText(self.format_result(result))
+
+    def on_failed(self, message: str):
+        self.output.setText(
+            "<b>Plate solving failed.</b><br><pre>{}</pre>".format(message)
+            if self.main_window.language == "en"
+            else "<b>Plate solving se nepodařil.</b><br><pre>{}</pre>".format(message)
+        )
+
+    def format_result(self, result: Dict[str, Any]) -> str:
+        if not result or not any(k for k in result.keys() if not str(k).startswith("_")):
+            return "No solution was found." if self.main_window.language == "en" else "Řešení nebylo nalezeno."
+        ra = self._value(result, "RA", "ra")
+        dec = self._value(result, "Dec", "DEC", "dec")
+        roll = self._value(result, "Roll", "ROLL", "roll")
+        fov = self._value(result, "FOV", "fov")
+        rmse = self._value(result, "RMSE", "rmse")
+        matches = self._value(result, "Matches", "matches")
+        prob = self._value(result, "Prob", "prob")
+        ra_float = self._float_or_none(ra)
+        dec_float = self._float_or_none(dec)
+        solve_seconds = result.get("_solve_seconds")
+        image_shape = result.get("_image_shape")
+        source_image_shape = result.get("_source_image_shape")
+        centroid_count = result.get("_centroids")
+        db_props = result.get("_database_properties") or {}
+        db_source = result.get("_database_source")
+        fov_short_side_estimate = result.get("_fov_short_side_estimate")
+        fov_short_side_tolerance = result.get("_fov_short_side_tolerance")
+        fov_aspect_ratio = result.get("_fov_aspect_ratio")
+        fov_estimate = result.get("_fov_estimate")
+        fov_tolerance = result.get("_fov_tolerance")
+        sweep_success = result.get("_sweep_success_fov_estimate")
+        solved = ra is not None and dec is not None and fov is not None
+
+        lines = ["<h3>Plate solve result</h3>" if self.main_window.language == "en" else "<h3>Výsledek plate solvingu</h3>"]
+        if not solved:
+            lines.append(
+                "<p><b>No solution was found.</b> Check FOV estimate, database FOV range, and detected star count.</p>"
+                if self.main_window.language == "en"
+                else "<p><b>Řešení nebylo nalezeno.</b> Zkontroluj odhad FOV, rozsah FOV databáze a počet detekovaných hvězd.</p>"
+            )
+        if solved and ra_float is not None and dec_float is not None:
+            lines.append(f"<b>RA:</b> {self._format_ra_hms(ra_float)} &nbsp; ({ra_float:.6f}°)<br>")
+            lines.append(f"<b>Dec:</b> {self._format_dec_dms(dec_float)} &nbsp; ({dec_float:+.6f}°)<br>")
+        fov_display = fov
+        fov_float = self._float_or_none(fov)
+        fov_width = fov_float
+        fov_height = None
+        fov_long_side = None
+        fov_short_side = None
+        fov_shape = source_image_shape or image_shape
+        if fov_width is not None and fov_shape is not None:
+            try:
+                h, w = int(fov_shape[0]), int(fov_shape[1])
+                if h > 0 and w > 0:
+                    # Tetra3/CEDAR return horizontal FOV, i.e. the image width.
+                    fov_height = fov_width * float(h) / float(w)
+                    fov_long_side = max(fov_width, fov_height)
+                    fov_short_side = min(fov_width, fov_height)
+            except Exception:
+                fov_height = None
+        if fov_long_side is not None and fov_short_side is not None:
+            fov_display = f"{fov_long_side:.6g}° x {fov_short_side:.6g}°"
+        scale_arcsec = None
+        if fov_width is not None and fov_shape is not None:
+            try:
+                w = max(1, int(fov_shape[1]))
+                scale_arcsec = fov_width * 3600.0 / float(w)
+            except Exception:
+                scale_arcsec = None
+        for label, value in (
+            ("Rotation / Roll", roll),
+            ("FOV", fov_display),
+            ("Scale", f'{scale_arcsec:.4g}"/px' if scale_arcsec is not None else None),
+            ("RMSE", rmse),
+            ("Matches", matches),
+            ("Probability", prob),
+            ("Detected centroids", centroid_count),
+            ("Source image", source_image_shape),
+            ("Solver image", image_shape),
+            ("FOV short-side estimate", fov_short_side_estimate),
+            ("FOV short-side tolerance", fov_short_side_tolerance),
+            ("FOV aspect multiplier", fov_aspect_ratio),
+            ("Time [s]", solve_seconds),
+        ):
+            if value is not None:
+                if isinstance(value, float):
+                    value = f"{value:.6g}"
+                lines.append(f"<b>{label}:</b> {value}<br>")
+        if (
+            not solved
+            and db_props
+            and fov_estimate is not None
+            and db_props.get("min_fov") is not None
+            and db_props.get("max_fov") is not None
+        ):
+            try:
+                lo = float(db_props.get("min_fov"))
+                hi = float(db_props.get("max_fov"))
+                fov_est = float(fov_estimate)
+                fov_tol = float(fov_tolerance or 0.0)
+                if fov_est + fov_tol < lo or fov_est - fov_tol > hi:
+                    lines.append(
+                        "<p><b>Warning:</b> The requested FOV range does not overlap the loaded database.</p>"
+                        if self.main_window.language == "en"
+                        else "<p><b>Upozornění:</b> Zadaný rozsah FOV se nepřekrývá s načtenou databází.</p>"
+                    )
+            except Exception:
+                pass
+        return "\n".join(lines)
+
+
+class CedarPlateSolveDialog(PlateSolveDialog):
+    def __init__(self, main_window: "AstroStackerWindow"):
+        super().__init__(main_window)
+        self.worker: Optional[CedarPlateSolveWorker] = None
+        self.setWindowTitle("Plate Solve - CEDAR")
+        if self.layout() is not None and self.layout().count() > 0:
+            first_item = self.layout().itemAt(0)
+            intro = first_item.widget() if first_item is not None else None
+            if isinstance(intro, QLabel):
+                intro.setText(
+                    "Experimental offline plate solving with CEDAR. Select the cedar-solve folder and enter FOV for the short image side."
+                    if main_window.language == "en"
+                    else "Experimentální offline plate solving pomocí CEDAR. Vyber složku cedar-solve a zadej FOV kratší strany obrazu."
+                )
+
+        self.cedar_path_edit = QLineEdit("")
+        self.cedar_path_edit.setPlaceholderText(
+            "Path to cedar-solve folder; empty = module from PYTHONPATH"
+            if main_window.language == "en"
+            else "Cesta ke složce cedar-solve; prázdné = modul z PYTHONPATH"
+        )
+        cedar_row = QHBoxLayout()
+        cedar_row.addWidget(self.cedar_path_edit, 1)
+        self.cedar_browse_btn = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        self.cedar_browse_btn.clicked.connect(self.browse_cedar_path)
+        cedar_row.addWidget(self.cedar_browse_btn)
+        cedar_form = QFormLayout()
+        cedar_form.addRow("CEDAR folder" if main_window.language == "en" else "Složka CEDAR", cedar_row)
+        self.layout().insertLayout(1, cedar_form)
+
+        self.database_edit.setPlaceholderText(
+            "Optional CEDAR .npz database path; empty = default_database"
+            if main_window.language == "en"
+            else "Volitelná cesta k CEDAR .npz databázi; prázdné = default_database"
+        )
+        self.output.setText(
+            "Open or stack an image, select the cedar-solve folder, enter approximate short-side FOV, then run Solve.\n"
+            "CEDAR is a faster Tetra3-compatible solver, but it still needs a database that covers the tested FOV."
+            if main_window.language == "en"
+            else "Otevři nebo slož snímek, vyber složku cedar-solve, zadej přibližné FOV kratší strany a spusť řešení.\n"
+            "CEDAR je rychlejší solver kompatibilní s Tetra3, ale stále potřebuje databázi pro testovaný rozsah FOV."
+        )
+        self.load_dialog_settings()
+
+    def settings_prefix(self) -> str:
+        return "plate/cedar"
+
+    def load_dialog_settings(self):
+        super().load_dialog_settings()
+        settings = self.main_window.settings_store
+        self.cedar_path_edit.setText(qsettings_text(settings, "plate/cedar/path", self.cedar_path_edit.text()))
+
+    def save_dialog_settings(self):
+        super().save_dialog_settings()
+        self.main_window.settings_store.setValue("plate/cedar/path", self.cedar_path_edit.text())
+
+    def browse_cedar_path(self):
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select cedar-solve folder" if self.main_window.language == "en" else "Vybrat složku cedar-solve",
+            "",
+        )
+        if folder:
+            self.cedar_path_edit.setText(folder)
+            self.save_dialog_settings()
+
+    def browse_database(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select CEDAR database" if self.main_window.language == "en" else "Vybrat CEDAR databázi",
+            "",
+            "CEDAR/Tetra3 database (*.npz);;All files (*)",
+        )
+        if filename:
+            self.database_edit.setText(filename)
+            self.save_dialog_settings()
+
+    def start_solve(self):
+        source = self.main_window.current_plate_solve_source()
+        if source is None:
+            QMessageBox.information(
+                self,
+                "Plate Solve",
+                "Open or stack an image first." if self.main_window.language == "en" else "Nejdříve otevři nebo slož snímek.",
+            )
+            return
+        self.save_dialog_settings()
+        self.solve_btn.setEnabled(False)
+        self._progress_lines = ["Solving with CEDAR..." if self.main_window.language == "en" else "Probíhá řešení pomocí CEDAR..."]
+        self.output.setPlainText("\n".join(self._progress_lines))
+        self.worker = CedarPlateSolveWorker(
+            source,
+            self.fov_spin.value(),
+            self.fov_error_spin.value(),
+            self.database_edit.text(),
+            self.max_edge_spin.value(),
+            self.match_radius_spin.value(),
+            self.pattern_stars_spin.value(),
+            self.detection_sigma_spin.value(),
+            self.max_returned_spin.value(),
+            self.sweep_check.isChecked(),
+            self.sweep_min_spin.value(),
+            self.sweep_max_spin.value(),
+            self.sweep_step_spin.value(),
+            self.cedar_path_edit.text(),
+        )
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished_ok.connect(self.on_solved)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(lambda: self.solve_btn.setEnabled(True))
+        self.worker.start()
+
+
+class AutoPlateSolveWorker(QThread):
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self,
+        image: np.ndarray,
+        source_path: Optional[str],
+        fov_deg: float,
+        timeout_seconds: int,
+        astap_path: str,
+        astap_database: str,
+        cedar_path: str,
+        cedar_database: str,
+        tetra_database: str,
+        max_edge: int,
+    ):
+        super().__init__()
+        self.image = np.asarray(image)
+        self.source_path = str(source_path or "").strip()
+        self.fov_deg = float(fov_deg)
+        self.timeout_seconds = int(max(1, min(5, timeout_seconds)))
+        self.astap_path = str(astap_path or "").strip()
+        self.astap_database = str(astap_database or "").strip()
+        self.cedar_path = str(cedar_path or "").strip()
+        self.cedar_database = str(cedar_database or "").strip()
+        self.tetra_database = str(tetra_database or "").strip()
+        self.max_edge = int(max(500, max_edge))
+
+    def _capture_worker(self, worker: QThread) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        box: Dict[str, Any] = {}
+        if hasattr(worker, "finished_ok"):
+            worker.finished_ok.connect(lambda result: box.update(result=result))  # type: ignore[attr-defined]
+        if hasattr(worker, "failed"):
+            worker.failed.connect(lambda message: box.update(error=message))  # type: ignore[attr-defined]
+        if hasattr(worker, "progress"):
+            worker.progress.connect(lambda message: self.progress.emit(str(message)))  # type: ignore[attr-defined]
+        worker.run()
+        return box.get("result"), box.get("error")
+
+    @staticmethod
+    def _tetra_like_solved(result: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(result, dict):
+            return False
+        return result.get("RA") is not None and result.get("Dec") is not None and result.get("FOV") is not None
+
+    def _run_astap(self) -> Tuple[Optional[Dict[str, Any]], Optional[str], float]:
+        started = time.perf_counter()
+        if not self.astap_path:
+            return None, "ASTAP CLI path is empty.", 0.0
+        self.progress.emit("Auto: starting ASTAP...")
+        worker = AstapSolveWorker(
+            self.image,
+            self.source_path,
+            self.astap_path,
+            self.fov_deg,
+            0.0,
+            self.astap_database,
+            0,
+            self.timeout_seconds,
+        )
+        result, error = self._capture_worker(worker)
+        elapsed = time.perf_counter() - started
+        if result and result.get("solved"):
+            result["_auto_backend"] = "ASTAP"
+            return result, None, elapsed
+        return None, error or "No solution.", elapsed
+
+    def _run_cedar(self) -> Tuple[Optional[Dict[str, Any]], Optional[str], float]:
+        started = time.perf_counter()
+        self.progress.emit("Auto: starting CEDAR...")
+        worker = CedarPlateSolveWorker(
+            self.image,
+            self.fov_deg,
+            max(0.05, self.fov_deg * 0.35),
+            self.cedar_database,
+            self.max_edge,
+            0.01,
+            8,
+            2.0,
+            80,
+            False,
+            self.fov_deg,
+            self.fov_deg,
+            0.25,
+            self.cedar_path,
+        )
+        result, error = self._capture_worker(worker)
+        elapsed = time.perf_counter() - started
+        if self._tetra_like_solved(result):
+            result["_auto_backend"] = "CEDAR"
+            return result, None, elapsed
+        return None, error or "No solution.", elapsed
+
+    def _run_tetra3(self) -> Tuple[Optional[Dict[str, Any]], Optional[str], float]:
+        started = time.perf_counter()
+        self.progress.emit("Auto: starting Tetra3...")
+        worker = PlateSolveWorker(
+            self.image,
+            self.fov_deg,
+            max(0.05, self.fov_deg * 0.35),
+            self.tetra_database,
+            self.max_edge,
+            0.01,
+            8,
+            2.0,
+            80,
+            False,
+            self.fov_deg,
+            self.fov_deg,
+            0.25,
+        )
+        result, error = self._capture_worker(worker)
+        elapsed = time.perf_counter() - started
+        if self._tetra_like_solved(result):
+            result["_auto_backend"] = "Tetra3"
+            return result, None, elapsed
+        return None, error or "No solution.", elapsed
+
+    def run(self):
+        attempts: List[Dict[str, Any]] = []
+        try:
+            self.progress.emit("Auto: preparing solver chain CEDAR -> ASTAP -> Tetra3...")
+            for backend, runner in (
+                ("CEDAR", self._run_cedar),
+                ("ASTAP", self._run_astap),
+                ("Tetra3", self._run_tetra3),
+            ):
+                result, error, elapsed = runner()
+                attempts.append(
+                    {
+                        "backend": backend,
+                        "seconds": elapsed,
+                        "solved": result is not None,
+                        "error": error,
+                    }
+                )
+                if result is not None:
+                    self.progress.emit(f"Auto: {backend} solved in {elapsed:.3f} s.")
+                    result["_auto_attempts"] = attempts
+                    self.finished_ok.emit(result)
+                    return
+                self.progress.emit(f"Auto: {backend} failed after {elapsed:.3f} s. {error or ''}".rstrip())
+            self.progress.emit("Auto: no backend found a solution.")
+            self.finished_ok.emit({"solved": False, "_auto_backend": None, "_auto_attempts": attempts})
+        except Exception as exc:
+            self.failed.emit(str(exc) + "\n\n" + traceback.format_exc())
+
+
+class AutoPlateSolveDialog(QDialog):
+    def __init__(self, main_window: "AstroStackerWindow"):
+        super().__init__(main_window)
+        self.main_window = main_window
+        self.worker: Optional[AutoPlateSolveWorker] = None
+        self.setWindowTitle("Plate Solve - Auto")
+        self.resize(660, 560)
+
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Common plate solving interface. Tries CEDAR, ASTAP, then Tetra3; stops after the first successful solution."
+            if main_window.language == "en"
+            else "Společné rozhraní plate solvingu. Zkusí CEDAR, ASTAP a potom Tetra3; zastaví se při prvním úspěšném řešení."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+
+        self.fov_spin = QDoubleSpinBox()
+        self.fov_spin.setRange(0.01, 120.0)
+        self.fov_spin.setDecimals(3)
+        self.fov_spin.setSingleStep(0.05)
+        self.fov_spin.setValue(0.70)
+        self.fov_spin.setSuffix(" deg")
+        form.addRow("FOV short side" if main_window.language == "en" else "FOV kratší strana", self.fov_spin)
+
+        self.timeout_spin = QSpinBox()
+        self.timeout_spin.setRange(1, 5)
+        self.timeout_spin.setValue(5)
+        self.timeout_spin.setSuffix(" s")
+        form.addRow("Timeout per backend" if main_window.language == "en" else "Timeout na backend", self.timeout_spin)
+
+        self.max_edge_spin = QSpinBox()
+        self.max_edge_spin.setRange(500, 8000)
+        self.max_edge_spin.setSingleStep(250)
+        self.max_edge_spin.setValue(2400)
+        self.max_edge_spin.setSuffix(" px")
+        form.addRow("Tetra/CEDAR image edge" if main_window.language == "en" else "Hrana obrazu Tetra/CEDAR", self.max_edge_spin)
+
+        self.astap_path_edit = QLineEdit(AstapSolveWorker.default_astap_path())
+        astap_row = QHBoxLayout()
+        astap_row.addWidget(self.astap_path_edit, 1)
+        astap_browse = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        astap_browse.clicked.connect(self.browse_astap)
+        astap_row.addWidget(astap_browse)
+        form.addRow("ASTAP CLI" if main_window.language == "en" else "ASTAP CLI", astap_row)
+
+        self.astap_database_edit = QLineEdit("d50")
+        form.addRow("ASTAP database" if main_window.language == "en" else "ASTAP databáze", self.astap_database_edit)
+
+        self.cedar_path_edit = QLineEdit("")
+        cedar_row = QHBoxLayout()
+        cedar_row.addWidget(self.cedar_path_edit, 1)
+        cedar_browse = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        cedar_browse.clicked.connect(self.browse_cedar_path)
+        cedar_row.addWidget(cedar_browse)
+        form.addRow("CEDAR folder" if main_window.language == "en" else "Složka CEDAR", cedar_row)
+
+        self.cedar_database_edit = QLineEdit("")
+        cedar_db_row = QHBoxLayout()
+        cedar_db_row.addWidget(self.cedar_database_edit, 1)
+        cedar_db_browse = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        cedar_db_browse.clicked.connect(lambda: self.browse_database(self.cedar_database_edit, "CEDAR"))
+        cedar_db_row.addWidget(cedar_db_browse)
+        form.addRow("CEDAR database" if main_window.language == "en" else "CEDAR databáze", cedar_db_row)
+
+        self.tetra_database_edit = QLineEdit("")
+        tetra_db_row = QHBoxLayout()
+        tetra_db_row.addWidget(self.tetra_database_edit, 1)
+        tetra_db_browse = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        tetra_db_browse.clicked.connect(lambda: self.browse_database(self.tetra_database_edit, "Tetra3"))
+        tetra_db_row.addWidget(tetra_db_browse)
+        form.addRow("Tetra3 database" if main_window.language == "en" else "Tetra3 databáze", tetra_db_row)
+
+        layout.addLayout(form)
+
+        self.solve_btn = QPushButton("Solve current image" if main_window.language == "en" else "Vyřešit aktuální snímek")
+        self.solve_btn.clicked.connect(self.start_solve)
+        layout.addWidget(self.solve_btn)
+
+        self.output = QTextBrowser()
+        self.output.setOpenExternalLinks(True)
+        self.output.setText(
+            "Timeout is limited to 5 seconds per backend. If CEDAR fails, ASTAP is tried; if ASTAP fails, Tetra3 is tried."
+            if main_window.language == "en"
+            else "Timeout je omezený na 5 sekund pro každý backend. Pokud selže CEDAR, zkusí se ASTAP; pokud selže ASTAP, zkusí se Tetra3."
+        )
+        layout.addWidget(self.output, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._progress_lines: List[str] = []
+        self._result_visible = False
+        self.load_dialog_settings()
+
+    def load_dialog_settings(self):
+        settings = self.main_window.settings_store
+        self.fov_spin.setValue(qsettings_float(settings, "plate/auto/fov", self.fov_spin.value()))
+        self.timeout_spin.setValue(qsettings_int(settings, "plate/auto/timeout", self.timeout_spin.value()))
+        self.max_edge_spin.setValue(qsettings_int(settings, "plate/auto/max_edge", self.max_edge_spin.value()))
+        self.astap_path_edit.setText(qsettings_text(settings, "plate/auto/astap_path", self.astap_path_edit.text()))
+        self.astap_database_edit.setText(qsettings_text(settings, "plate/auto/astap_database", self.astap_database_edit.text()))
+        self.cedar_path_edit.setText(qsettings_text(settings, "plate/auto/cedar_path", self.cedar_path_edit.text()))
+        self.cedar_database_edit.setText(qsettings_text(settings, "plate/auto/cedar_database", self.cedar_database_edit.text()))
+        self.tetra_database_edit.setText(qsettings_text(settings, "plate/auto/tetra_database", self.tetra_database_edit.text()))
+
+    def save_dialog_settings(self):
+        settings = self.main_window.settings_store
+        settings.setValue("plate/auto/fov", self.fov_spin.value())
+        settings.setValue("plate/auto/timeout", self.timeout_spin.value())
+        settings.setValue("plate/auto/max_edge", self.max_edge_spin.value())
+        settings.setValue("plate/auto/astap_path", self.astap_path_edit.text())
+        settings.setValue("plate/auto/astap_database", self.astap_database_edit.text())
+        settings.setValue("plate/auto/cedar_path", self.cedar_path_edit.text())
+        settings.setValue("plate/auto/cedar_database", self.cedar_database_edit.text())
+        settings.setValue("plate/auto/tetra_database", self.tetra_database_edit.text())
+
+    def reject(self):
+        self.save_dialog_settings()
+        super().reject()
+
+    def closeEvent(self, event):
+        self.save_dialog_settings()
+        super().closeEvent(event)
+
+    def browse_astap(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select ASTAP CLI" if self.main_window.language == "en" else "Vybrat ASTAP CLI",
+            "",
+            "Executable (*)",
+        )
+        if filename:
+            self.astap_path_edit.setText(filename)
+            self.save_dialog_settings()
+
+    def browse_cedar_path(self):
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select cedar-solve folder" if self.main_window.language == "en" else "Vybrat složku cedar-solve",
+            "",
+        )
+        if folder:
+            self.cedar_path_edit.setText(folder)
+            self.save_dialog_settings()
+
+    def browse_database(self, edit: QLineEdit, label: str):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Select {label} database" if self.main_window.language == "en" else f"Vybrat {label} databázi",
+            "",
+            "Plate database (*.npz);;All files (*)",
+        )
+        if filename:
+            edit.setText(filename)
+            self.save_dialog_settings()
+
+    def start_solve(self):
+        source = self.main_window.current_plate_solve_source()
+        if source is None:
+            QMessageBox.information(
+                self,
+                "Plate Solve",
+                "Open or stack an image first." if self.main_window.language == "en" else "Nejdříve otevři nebo slož snímek.",
+            )
+            return
+        self.save_dialog_settings()
+        self.solve_btn.setEnabled(False)
+        self._result_visible = False
+        self._progress_lines = [
+            "Solving automatically..." if self.main_window.language == "en" else "Probíhá automatické řešení..."
+        ]
+        self.output.setPlainText("\n".join(self._progress_lines))
+        self.worker = AutoPlateSolveWorker(
+            source,
+            self.main_window.current_plate_solve_source_path(),
+            self.fov_spin.value(),
+            self.timeout_spin.value(),
+            self.astap_path_edit.text(),
+            self.astap_database_edit.text(),
+            self.cedar_path_edit.text(),
+            self.cedar_database_edit.text(),
+            self.tetra_database_edit.text(),
+            self.max_edge_spin.value(),
+        )
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished_ok.connect(self.on_solved)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(lambda: self.solve_btn.setEnabled(True))
+        self.worker.start()
+
+    def on_progress(self, message: str):
+        if self._result_visible:
+            return
+        self._progress_lines.append(str(message))
+        self.output.setPlainText("\n".join(self._progress_lines[-160:]))
+
+    def on_solved(self, result: Dict[str, Any]):
+        self._result_visible = True
+        backend = str(result.get("_auto_backend") or "Auto")
+        self.main_window.set_plate_solve_result(result, backend)
+        self.output.setText(self.format_result(result))
+
+    def on_failed(self, message: str):
+        self._result_visible = True
+        self.output.setText(
+            "<b>Auto plate solving failed.</b><br><pre>{}</pre>".format(message)
+            if self.main_window.language == "en"
+            else "<b>Automatický plate solving se nepodařil.</b><br><pre>{}</pre>".format(message)
+        )
+
+    def _format_tetra_like(self, result: Dict[str, Any]) -> str:
+        helper = PlateSolveDialog(self.main_window)
+        return helper.format_result(result)
+
+    def _format_astap_like(self, result: Dict[str, Any]) -> str:
+        helper = AstapPlateSolveDialog(self.main_window)
+        return helper.format_result(result)
+
+    def format_result(self, result: Dict[str, Any]) -> str:
+        backend = result.get("_auto_backend")
+        lines = ["<h3>Auto plate solve result</h3>" if self.main_window.language == "en" else "<h3>Výsledek automatického plate solvingu</h3>"]
+        if backend:
+            lines.append(
+                f"<p><b>Successful backend:</b> {backend}</p>"
+                if self.main_window.language == "en"
+                else f"<p><b>Úspěšný backend:</b> {backend}</p>"
+            )
+        else:
+            lines.append(
+                "<p><b>No solver found a solution.</b></p>"
+                if self.main_window.language == "en"
+                else "<p><b>Žádný solver nenašel řešení.</b></p>"
+            )
+
+        attempts = result.get("_auto_attempts") or []
+        if attempts:
+            lines.append("<h4>Backend attempts</h4><pre>")
+            for attempt in attempts:
+                status = "OK" if attempt.get("solved") else "--"
+                error_lines = str(attempt.get("error") or "").splitlines()
+                error = html.escape(error_lines[0][:120]) if error_lines else ""
+                lines.append(
+                    f"{status}  {attempt.get('backend')}  "
+                    f"{float(attempt.get('seconds') or 0.0):.3f}s"
+                    + (f"  {error}" if error else "")
+                    + "\n"
+                )
+            lines.append("</pre>")
+
+        if backend == "ASTAP":
+            lines.append(self._format_astap_like(result))
+        elif backend in {"CEDAR", "Tetra3"}:
+            lines.append(self._format_tetra_like(result))
+        return "\n".join(lines)
+
+
+class AstapSolveWorker(QThread):
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self,
+        image: np.ndarray,
+        source_path: Optional[str],
+        astap_path: str,
+        fov_deg: float,
+        search_radius_deg: float,
+        database_code: str,
+        downsample: int,
+        timeout_seconds: int,
+    ):
+        super().__init__()
+        self.image = np.asarray(image)
+        self.source_path = str(source_path or "").strip()
+        self.astap_path = str(astap_path or "").strip()
+        self.fov_deg = float(fov_deg)
+        self.search_radius_deg = float(search_radius_deg)
+        self.database_code = str(database_code or "").strip()
+        self.downsample = int(max(0, downsample))
+        self.timeout_seconds = int(max(5, timeout_seconds))
+
+    @staticmethod
+    def default_astap_path() -> str:
+        candidates = [
+            Path("/Users/josef/Downloads/astap_cli"),
+            Path("/Applications/ASTAP.app/Contents/MacOS/astap"),
+        ]
+        found = shutil.which("astap_cli") or shutil.which("astap")
+        if found:
+            candidates.insert(0, Path(found))
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+        return ""
+
+    @staticmethod
+    def _image_to_mono_float(image: np.ndarray) -> np.ndarray:
+        arr = np.asarray(image, dtype=np.float32)
+        if arr.ndim == 3:
+            channels = np.nan_to_num(arr[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
+            arr = np.max(channels, axis=2)
+        if arr.ndim != 2:
+            raise ValueError("ASTAP plate solving needs a 2D or RGB image.")
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        return np.asarray(arr, dtype=np.float32)
+
+    @staticmethod
+    def _write_temp_fits(image: np.ndarray, path: Path) -> Tuple[int, int]:
+        if fits is None:
+            raise RuntimeError("Astropy is required to write the temporary FITS file for ASTAP.")
+        mono = AstapSolveWorker._image_to_mono_float(image)
+        h, w = mono.shape[:2]
+        header = fits.Header()
+        header["ORIGIN"] = "Astro Stacker"
+        header["BUNIT"] = "adu"
+        fits.PrimaryHDU(data=mono.astype(np.float32), header=header).writeto(path, overwrite=True)
+        return int(h), int(w)
+
+    @staticmethod
+    def _strip_value(value: str) -> str:
+        text = str(value or "").strip()
+        if "/" in text:
+            text = text.split("/", 1)[0].strip()
+        return text.strip().strip("'\"")
+
+    @classmethod
+    def _parse_text_values(cls, text: str) -> Dict[str, str]:
+        values: Dict[str, str] = {}
+        for raw_line in str(text or "").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if "=" in line:
+                key, value = line.split("=", 1)
+            else:
+                match = re.match(r"^([A-Za-z0-9_]+)\s+(.+)$", line)
+                if not match:
+                    continue
+                key, value = match.group(1), match.group(2)
+            key = key.strip().strip("'\"").upper()
+            if key:
+                values[key] = cls._strip_value(value)
+        return values
+
+    @staticmethod
+    def _float_value(values: Dict[str, str], *keys: str) -> Optional[float]:
+        for key in keys:
+            value = values.get(key.upper())
+            if value is None:
+                continue
+            try:
+                return float(str(value).replace(",", "."))
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _safe_read_text(path: Path) -> str:
+        if not path.is_file():
+            return ""
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    @classmethod
+    def _collect_result_files(cls, temp_dir: Path, input_path: Path, output_base: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
+        values: Dict[str, str] = {}
+        texts: Dict[str, str] = {}
+        candidates = [
+            output_base.with_suffix(".ini"),
+            output_base.with_suffix(".wcs"),
+            output_base.with_suffix(".log"),
+        ]
+        if input_path.parent == temp_dir:
+            candidates.extend(
+                [
+                    input_path.with_suffix(".ini"),
+                    input_path.with_suffix(".wcs"),
+                    input_path.with_suffix(".log"),
+                ]
+            )
+        for candidate in sorted(set(candidates), key=lambda p: str(p)):
+            text = cls._safe_read_text(candidate)
+            if text:
+                texts[candidate.name] = text
+                values.update(cls._parse_text_values(text))
+        for candidate in temp_dir.glob("*"):
+            if candidate.suffix.lower() not in {".ini", ".wcs", ".log"}:
+                continue
+            if not candidate.stem.startswith(output_base.name):
+                continue
+            if candidate.name in texts:
+                continue
+            text = cls._safe_read_text(candidate)
+            if text:
+                texts[candidate.name] = text
+                values.update(cls._parse_text_values(text))
+        return values, texts
+
+    @staticmethod
+    def _derive_pixel_scale_arcsec(values: Dict[str, str]) -> Optional[float]:
+        cd11 = AstapSolveWorker._float_value(values, "CD1_1")
+        cd21 = AstapSolveWorker._float_value(values, "CD2_1")
+        if cd11 is not None and cd21 is not None:
+            return math.hypot(cd11, cd21) * 3600.0
+        cdelt1 = AstapSolveWorker._float_value(values, "CDELT1")
+        cdelt2 = AstapSolveWorker._float_value(values, "CDELT2")
+        if cdelt1 is not None or cdelt2 is not None:
+            vals = [abs(v) for v in (cdelt1, cdelt2) if v is not None]
+            if vals:
+                return float(sum(vals) / len(vals)) * 3600.0
+        return None
+
+    @staticmethod
+    def _derive_roll_deg(values: Dict[str, str]) -> Optional[float]:
+        cd11 = AstapSolveWorker._float_value(values, "CD1_1")
+        cd21 = AstapSolveWorker._float_value(values, "CD2_1")
+        if cd11 is None or cd21 is None:
+            return None
+        return math.degrees(math.atan2(cd21, cd11))
+
+    @staticmethod
+    def _derive_fov_degrees(image_shape: Tuple[int, int], pixel_scale_arcsec: Optional[float]) -> Optional[Tuple[float, float]]:
+        if pixel_scale_arcsec is None:
+            return None
+        try:
+            h, w = int(image_shape[0]), int(image_shape[1])
+            scale_deg = float(pixel_scale_arcsec) / 3600.0
+            fov_w = max(0.0, w * scale_deg)
+            fov_h = max(0.0, h * scale_deg)
+            return max(fov_w, fov_h), min(fov_w, fov_h)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _fov_attempt_values(fov_deg: float) -> List[float]:
+        base = max(0.01, float(fov_deg))
+        values = [base, base * 0.9, base * 1.1, base * 0.7, base * 1.3]
+        unique: List[float] = []
+        for value in values:
+            rounded = round(float(value), 6)
+            if rounded > 0 and rounded not in unique:
+                unique.append(rounded)
+        return unique
+
+    def run(self):
+        try:
+            astap_path = Path(self.astap_path).expanduser()
+            self.progress.emit("ASTAP: checking CLI executable...")
+            if not astap_path.is_file():
+                raise RuntimeError(
+                    "ASTAP CLI executable was not found. Select astap_cli or ASTAP.app/Contents/MacOS/astap."
+                )
+            with tempfile.TemporaryDirectory(prefix="astro_stacker_astap_") as temp_name:
+                temp_dir = Path(temp_name)
+                original_path = Path(self.source_path).expanduser() if self.source_path else None
+                if (
+                    original_path is not None
+                    and original_path.is_file()
+                    and original_path.suffix.lower() in {".fit", ".fits"}
+                ):
+                    input_path = original_path
+                    image_shape = tuple(int(v) for v in self.image.shape[:2])
+                    input_mode = "original FIT"
+                    self.progress.emit(f"ASTAP: using original FIT {input_path.name}...")
+                else:
+                    input_path = temp_dir / "astap_input.fits"
+                    self.progress.emit("ASTAP: writing temporary mono FIT...")
+                    image_shape = self._write_temp_fits(self.image, input_path)
+                    input_mode = "temporary mono FIT"
+                total_started = time.perf_counter()
+                attempts: List[Dict[str, Any]] = []
+                completed: Optional[subprocess.CompletedProcess[str]] = None
+                values: Dict[str, str] = {}
+                file_texts: Dict[str, str] = {}
+                stdout = ""
+                stderr = ""
+                command: List[str] = []
+                ra_deg: Optional[float] = None
+                dec_deg: Optional[float] = None
+                solved = False
+                successful_fov: Optional[float] = None
+                fov_attempts = self._fov_attempt_values(self.fov_deg)
+                for attempt_index, fov_value in enumerate(fov_attempts):
+                    output_base = temp_dir / f"astap_result_{attempt_index}"
+                    command = [
+                        str(astap_path),
+                        "-f",
+                        str(input_path),
+                        "-fov",
+                        f"{fov_value:.6g}",
+                        "-z",
+                        str(self.downsample),
+                        "-o",
+                        str(output_base),
+                        "-wcs",
+                        "-log",
+                    ]
+                    if self.search_radius_deg > 0:
+                        command.extend(["-r", f"{self.search_radius_deg:.6g}"])
+                    if self.database_code:
+                        command.extend(["-D", self.database_code])
+                    self.progress.emit(
+                        f"ASTAP: trying FOV {fov_value:.3f} deg ({attempt_index + 1}/{len(fov_attempts)})..."
+                    )
+                    attempt_started = time.perf_counter()
+                    try:
+                        completed = subprocess.run(
+                            command,
+                            cwd=str(temp_dir),
+                            capture_output=True,
+                            text=True,
+                            timeout=self.timeout_seconds,
+                            check=False,
+                        )
+                        attempt_elapsed = time.perf_counter() - attempt_started
+                        values, file_texts = self._collect_result_files(temp_dir, input_path, output_base)
+                        stdout = completed.stdout or ""
+                        stderr = completed.stderr or ""
+                        values.update(self._parse_text_values(stdout))
+                        values.update(self._parse_text_values(stderr))
+                        ra_deg = self._float_value(values, "CRVAL1", "RA", "OBJCTRA")
+                        dec_deg = self._float_value(values, "CRVAL2", "DEC", "OBJCTDEC")
+                        solved = ra_deg is not None and dec_deg is not None
+                        attempts.append(
+                            {
+                                "fov": fov_value,
+                                "seconds": attempt_elapsed,
+                                "return_code": completed.returncode,
+                                "solved": solved,
+                            }
+                        )
+                        if solved:
+                            successful_fov = fov_value
+                            self.progress.emit(f"ASTAP: solution found at FOV {fov_value:.3f} deg.")
+                            break
+                        self.progress.emit(f"ASTAP: no solution at FOV {fov_value:.3f} deg.")
+                    except subprocess.TimeoutExpired:
+                        attempt_elapsed = time.perf_counter() - attempt_started
+                        attempts.append(
+                            {
+                                "fov": fov_value,
+                                "seconds": attempt_elapsed,
+                                "return_code": "timeout",
+                                "solved": False,
+                            }
+                        )
+                        self.progress.emit(f"ASTAP: FOV {fov_value:.3f} deg timed out.")
+                        continue
+                elapsed = time.perf_counter() - total_started
+                pixel_scale_arcsec = self._derive_pixel_scale_arcsec(values)
+                solved_fov = self._derive_fov_degrees(image_shape, pixel_scale_arcsec)
+                result = {
+                    "solved": solved,
+                    "RA": ra_deg,
+                    "Dec": dec_deg,
+                    "Roll": self._derive_roll_deg(values),
+                    "PixelScaleArcsec": pixel_scale_arcsec,
+                    "SolvedFOV": solved_fov,
+                    "FOVEstimate": self.fov_deg,
+                    "SuccessfulFOV": successful_fov,
+                    "FOVAttempts": attempts,
+                    "SearchRadius": self.search_radius_deg,
+                    "Database": self.database_code,
+                    "InputMode": input_mode,
+                    "InputPath": str(input_path),
+                    "ReturnCode": completed.returncode if completed is not None else None,
+                    "TimeSeconds": elapsed,
+                    "ImageShape": image_shape,
+                    "Command": command,
+                    "Values": values,
+                    "Stdout": stdout,
+                    "Stderr": stderr,
+                    "OutputFiles": file_texts,
+                }
+                self.finished_ok.emit(result)
+        except subprocess.TimeoutExpired as exc:
+            self.failed.emit(
+                f"ASTAP CLI timed out after {self.timeout_seconds} seconds.\n\n{exc}"
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc) + "\n\n" + traceback.format_exc())
+
+
+class AstapPlateSolveDialog(QDialog):
+    def __init__(self, main_window: "AstroStackerWindow"):
+        super().__init__(main_window)
+        self.main_window = main_window
+        self.worker: Optional[AstapSolveWorker] = None
+        self.setWindowTitle("Plate Solve - ASTAP CLI")
+        self.resize(620, 520)
+
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            "External ASTAP CLI plate solving. Select astap_cli, set the approximate FOV, and run Solve."
+            if main_window.language == "en"
+            else "Externí plate solving přes ASTAP CLI. Vyber astap_cli, nastav přibližné FOV a spusť řešení."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        self.astap_path_edit = QLineEdit(AstapSolveWorker.default_astap_path())
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.astap_path_edit, 1)
+        self.astap_browse_btn = QPushButton("Browse..." if main_window.language == "en" else "Vybrat...")
+        self.astap_browse_btn.clicked.connect(self.browse_astap)
+        path_row.addWidget(self.astap_browse_btn)
+        form.addRow("ASTAP CLI" if main_window.language == "en" else "ASTAP CLI", path_row)
+
+        self.database_edit = QLineEdit("d50")
+        self.database_edit.setPlaceholderText("d50, d80, h18..." if main_window.language == "en" else "d50, d80, h18...")
+        form.addRow("Database code" if main_window.language == "en" else "Kód databáze", self.database_edit)
+
+        self.fov_spin = QDoubleSpinBox()
+        self.fov_spin.setRange(0.01, 120.0)
+        self.fov_spin.setDecimals(3)
+        self.fov_spin.setSingleStep(0.05)
+        self.fov_spin.setValue(0.70)
+        self.fov_spin.setSuffix(" deg")
+        form.addRow("FOV short side" if main_window.language == "en" else "FOV kratší strana", self.fov_spin)
+
+        self.radius_spin = QDoubleSpinBox()
+        self.radius_spin.setRange(0.0, 180.0)
+        self.radius_spin.setDecimals(2)
+        self.radius_spin.setSingleStep(1.0)
+        self.radius_spin.setValue(0.0)
+        self.radius_spin.setSpecialValueText("auto")
+        self.radius_spin.setSuffix(" deg")
+        form.addRow("Search radius" if main_window.language == "en" else "Poloměr hledání", self.radius_spin)
+
+        self.downsample_spin = QSpinBox()
+        self.downsample_spin.setRange(0, 8)
+        self.downsample_spin.setValue(0)
+        self.downsample_spin.setSpecialValueText("auto")
+        form.addRow("Downsample" if main_window.language == "en" else "Zmenšení", self.downsample_spin)
+
+        self.timeout_spin = QSpinBox()
+        self.timeout_spin.setRange(5, 1800)
+        self.timeout_spin.setValue(5)
+        self.timeout_spin.setSuffix(" s")
+        form.addRow("Timeout" if main_window.language == "en" else "Timeout", self.timeout_spin)
+
+        layout.addLayout(form)
+
+        self.solve_btn = QPushButton("Solve current image" if main_window.language == "en" else "Vyřešit aktuální snímek")
+        self.solve_btn.clicked.connect(self.start_solve)
+        layout.addWidget(self.solve_btn)
+
+        self.output = QTextBrowser()
+        self.output.setText(
+            "ASTAP CLI writes the solution to temporary .ini/.wcs files; Astro Stacker reads them and shows RA/Dec here. Opened FIT files are passed directly so ASTAP can use their original header. FOV is tried at the entered value and nearby -10%, +10%, -30%, +30% values."
+            if main_window.language == "en"
+            else "ASTAP CLI zapíše řešení do dočasných .ini/.wcs souborů; Astro Stacker je přečte a zobrazí RA/Dec zde. Otevřené FIT soubory se předávají přímo, aby ASTAP mohl použít původní hlavičku. FOV se zkouší na zadané hodnotě a blízkých hodnotách -10 %, +10 %, -30 %, +30 %."
+        )
+        layout.addWidget(self.output, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._progress_lines: List[str] = []
+        self.load_dialog_settings()
+
+    def load_dialog_settings(self):
+        settings = self.main_window.settings_store
+        self.astap_path_edit.setText(qsettings_text(settings, "plate/astap/path", self.astap_path_edit.text()))
+        self.database_edit.setText(qsettings_text(settings, "plate/astap/database", self.database_edit.text()))
+        self.fov_spin.setValue(qsettings_float(settings, "plate/astap/fov", self.fov_spin.value()))
+        self.radius_spin.setValue(qsettings_float(settings, "plate/astap/radius", self.radius_spin.value()))
+        self.downsample_spin.setValue(qsettings_int(settings, "plate/astap/downsample", self.downsample_spin.value()))
+        self.timeout_spin.setValue(qsettings_int(settings, "plate/astap/timeout", self.timeout_spin.value()))
+
+    def save_dialog_settings(self):
+        settings = self.main_window.settings_store
+        settings.setValue("plate/astap/path", self.astap_path_edit.text())
+        settings.setValue("plate/astap/database", self.database_edit.text())
+        settings.setValue("plate/astap/fov", self.fov_spin.value())
+        settings.setValue("plate/astap/radius", self.radius_spin.value())
+        settings.setValue("plate/astap/downsample", self.downsample_spin.value())
+        settings.setValue("plate/astap/timeout", self.timeout_spin.value())
+
+    def reject(self):
+        self.save_dialog_settings()
+        super().reject()
+
+    def closeEvent(self, event):
+        self.save_dialog_settings()
+        super().closeEvent(event)
+
+    def browse_astap(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select ASTAP CLI" if self.main_window.language == "en" else "Vybrat ASTAP CLI",
+            str(Path(self.astap_path_edit.text()).expanduser().parent) if self.astap_path_edit.text() else "",
+            "Executable files (*)",
+        )
+        if filename:
+            self.astap_path_edit.setText(filename)
+            self.save_dialog_settings()
+
+    @staticmethod
+    def _format_ra_hms(ra_deg: float) -> str:
+        total_seconds = (float(ra_deg) % 360.0) / 15.0 * 3600.0
+        hours = int(total_seconds // 3600)
+        minutes = int((total_seconds - hours * 3600) // 60)
+        seconds = total_seconds - hours * 3600 - minutes * 60
+        return f"{hours:02d}h {minutes:02d}m {seconds:05.2f}s"
+
+    @staticmethod
+    def _format_dec_dms(dec_deg: float) -> str:
+        sign = "+" if float(dec_deg) >= 0 else "-"
+        total_seconds = abs(float(dec_deg)) * 3600.0
+        degrees = int(total_seconds // 3600)
+        minutes = int((total_seconds - degrees * 3600) // 60)
+        seconds = total_seconds - degrees * 3600 - minutes * 60
+        return f"{sign}{degrees:02d}° {minutes:02d}′ {seconds:05.2f}″"
+
+    def start_solve(self):
+        source = self.main_window.current_plate_solve_source()
+        if source is None:
+            QMessageBox.information(
+                self,
+                "Plate Solve",
+                "Open or stack an image first." if self.main_window.language == "en" else "Nejdříve otevři nebo slož snímek.",
+            )
+            return
+        self.save_dialog_settings()
+        self.solve_btn.setEnabled(False)
+        self._progress_lines = [
+            "Solving with ASTAP CLI..." if self.main_window.language == "en" else "Probíhá řešení přes ASTAP CLI..."
+        ]
+        self.output.setPlainText("\n".join(self._progress_lines))
+        self.worker = AstapSolveWorker(
+            source,
+            self.main_window.current_plate_solve_source_path(),
+            self.astap_path_edit.text(),
+            self.fov_spin.value(),
+            self.radius_spin.value(),
+            self.database_edit.text(),
+            self.downsample_spin.value(),
+            self.timeout_spin.value(),
+        )
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished_ok.connect(self.on_solved)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(lambda: self.solve_btn.setEnabled(True))
+        self.worker.start()
+
+    def on_progress(self, message: str):
+        if not hasattr(self, "_progress_lines"):
+            self._progress_lines = []
+        self._progress_lines.append(str(message))
+        self.output.setPlainText("\n".join(self._progress_lines[-120:]))
+
+    def on_solved(self, result: Dict[str, Any]):
+        self.main_window.set_plate_solve_result(result, "ASTAP")
+        self.output.setText(self.format_result(result))
+
+    def on_failed(self, message: str):
+        self.output.setText(
+            "<b>ASTAP plate solving failed.</b><br><pre>{}</pre>".format(message)
+            if self.main_window.language == "en"
+            else "<b>ASTAP plate solving se nepodařil.</b><br><pre>{}</pre>".format(message)
+        )
+
+    def format_result(self, result: Dict[str, Any]) -> str:
+        lines = ["<h3>ASTAP CLI plate solve result</h3>" if self.main_window.language == "en" else "<h3>Výsledek ASTAP CLI plate solvingu</h3>"]
+        solved = bool(result.get("solved"))
+        ra = result.get("RA")
+        dec = result.get("Dec")
+        if solved and ra is not None and dec is not None:
+            lines.append(f"<b>RA:</b> {self._format_ra_hms(float(ra))} &nbsp; ({float(ra):.6f}°)<br>")
+            lines.append(f"<b>Dec:</b> {self._format_dec_dms(float(dec))} &nbsp; ({float(dec):+.6f}°)<br>")
+        else:
+            lines.append(
+                "<p><b>No solution was found.</b></p>"
+                if self.main_window.language == "en"
+                else "<p><b>Řešení nebylo nalezeno.</b></p>"
+            )
+        solved_fov = result.get("SolvedFOV")
+        if solved_fov is not None:
+            try:
+                long_fov, short_fov = float(solved_fov[0]), float(solved_fov[1])
+                lines.append(f"<b>FOV:</b> {long_fov:.6g}° x {short_fov:.6g}°<br>")
+            except Exception:
+                pass
+        pixel_scale = result.get("PixelScaleArcsec")
+        if pixel_scale is not None:
+            try:
+                lines.append(f"<b>Scale:</b> {float(pixel_scale):.4g}\"/px<br>")
+            except Exception:
+                lines.append(f"<b>Scale:</b> {pixel_scale}<br>")
+        for label, value in (
+            ("Roll", result.get("Roll")),
+            ("RMSE", result.get("Values", {}).get("RMSE")),
+            ("Database", result.get("Database")),
+            ("Input", result.get("InputMode")),
+            ("Time [s]", result.get("TimeSeconds")),
+            ("Image shape", result.get("ImageShape")),
+        ):
+            if value is not None:
+                if isinstance(value, float):
+                    value = f"{value:.6g}"
+                lines.append(f"<b>{label}:</b> {value}<br>")
+        attempts = result.get("FOVAttempts") or []
+        if attempts:
+            lines.append("<h4>FOV attempts</h4><pre>")
+            for attempt in attempts:
+                status = "OK" if attempt.get("solved") else "--"
+                lines.append(
+                    f"{status}  FOV {attempt.get('fov')} deg"
+                    f"  time {float(attempt.get('seconds') or 0.0):.3f}s"
+                    f"  return {attempt.get('return_code')}\n"
+                )
+            lines.append("</pre>")
+        return "\n".join(lines)
 
 
 class AlpacaClient:
@@ -9390,10 +12121,11 @@ class AlpacaCameraDialog(QDialog):
             QApplication.restoreOverrideCursor()
 
     def choose_output_folder(self):
+        start_dir = self.folder_edit.text().strip() or self.main_window.folder_dialog_start_dir()
         selected = QFileDialog.getExistingDirectory(
             self,
             self.tr_cam("select_folder_title", "Select Live stack folder"),
-            self.folder_edit.text(),
+            start_dir,
         )
         if selected:
             self.folder_edit.setText(selected)
@@ -9415,6 +12147,7 @@ class AlpacaCameraDialog(QDialog):
             return
 
         self.main_window.folder = output_folder
+        self.main_window.save_last_folder_path(output_folder)
         self.main_window.folder_label.setText(
             f"{self.main_window.tr_ui('folder_prefix')}: {output_folder}"
         )
@@ -9589,6 +12322,7 @@ class AstroStackerWindow(QMainWindow):
             "pixinsight": "PixInsight",
             "pixinsight_tooltip": "Otevře PixInsight a zaregistruje AS_Stacker wrapper do menu Script > Utilities.",
             "stacking": "Skládání", "max_images": "Max. snímků", "sigma": "Sigma",
+            "engine": "Engine", "rejection": "Odmítání",
             "fit_only": "Pouze RAW",
             "normalize_bg": "Normalizovat pozadí", "mp_cpu": "Použít multiprocessing CPU",
             "gpu": "Použít GPU (CUDA/Metal)", "cpu_processes": "CPU procesy",
@@ -9604,6 +12338,8 @@ class AstroStackerWindow(QMainWindow):
             "strict_stars": "Přísný filtr hvězd", "bayer_fit": "Bayer FIT",
             "satellite_trail_filter": "Satelitní stopa",
             "satellite_trail_tooltip": "Detekuje dlouhé rovné satelitní stopy, při skládání zamaskuje jejich pixely a podezřelé snímky označí v tabulce kvality.",
+            "save_alignment": "Použít cache alignmentu",
+            "save_alignment_tooltip": "Ukládá a znovu používá transformační matice zarovnání. Pokud sedí snímky, reference a nastavení, další skládání přeskočí výpočet alignmentu.",
             "mark_comet_start": "Kometa první", "mark_comet_end": "Kometa poslední",
             "clear_comet_marks": "Kometa smaž",
             "clear_comet_marks_done": "Poloha komety byla smazána.",
@@ -9792,6 +12528,7 @@ class AstroStackerWindow(QMainWindow):
             "pixinsight": "PixInsight",
             "pixinsight_tooltip": "Opens PixInsight and registers the AS_Stacker wrapper under Script > Utilities.",
             "stacking": "Stacking", "max_images": "Max. frames", "sigma": "Sigma",
+            "engine": "Engine", "rejection": "Rejection",
             "fit_only": "RAW only",
             "normalize_bg": "Normalize background", "mp_cpu": "Use CPU multiprocessing",
             "gpu": "Use GPU (CUDA/Metal)", "cpu_processes": "CPU processes",
@@ -9807,6 +12544,8 @@ class AstroStackerWindow(QMainWindow):
             "strict_stars": "Strict star filter", "bayer_fit": "Bayer FIT",
             "satellite_trail_filter": "Satellite trail",
             "satellite_trail_tooltip": "Detects long straight satellite trails, masks their pixels during stacking, and marks suspect frames in the quality table.",
+            "save_alignment": "Use alignment cache",
+            "save_alignment_tooltip": "Saves and reuses alignment transformation matrices. If frames, reference, and settings match, the next stack skips alignment calculation.",
             "mark_comet_start": "Comet First", "mark_comet_end": "Comet Last",
             "clear_comet_marks": "Comet Clear",
             "clear_comet_marks_done": "Comet position cleared.",
@@ -9993,6 +12732,15 @@ class AstroStackerWindow(QMainWindow):
     def tr_ui(self, key: str) -> str:
         return self.TRANSLATIONS.get(getattr(self, "language", "en"), self.TRANSLATIONS["en"]).get(key, key)
 
+    def open_requested_paths(self, raw_paths: Any) -> None:
+        paths = normalize_open_paths(raw_paths)
+        if not paths:
+            return
+        path = paths[0]
+        if not path.exists() or not path.is_file():
+            return
+        self.open_image_path(path, add_to_recent=True)
+
     def optimal_cpu_processes(self) -> int:
         cpu_count = max(1, os.cpu_count() or 1)
         if cpu_count <= 2:
@@ -10079,9 +12827,15 @@ class AstroStackerWindow(QMainWindow):
         self.awaiting_comet_click: bool = False
         self.comet_click_mode: Optional[str] = None  # "start" | "end"
         self.preview_override_path: Optional[str] = None
+        self.last_plate_solve_result: Optional[Dict[str, Any]] = None
+        self.last_plate_solve_source_shape: Optional[Tuple[int, int]] = None
+        self.last_plate_solve_source_path: Optional[str] = None
+        self.plate_catalog_annotations: List[Tuple[float, float, str, str]] = []
+        self.plate_catalog_annotation_shape: Optional[Tuple[int, int]] = None
         self.preview_sequence_paths: List[Path] = []
         self.preview_sequence_loading: bool = False
         self.settings_store = QSettings("AstroStacker", "AstroStacker")
+        self.last_folder_path: Optional[Path] = self.load_last_folder_path()
         self.recent_image_actions: List[QAction] = []
         self.slider_value_labels: Dict[QSlider, ArrowDoubleSpinBox] = {}
         self.simple_mode_hidden_widgets: List[QWidget] = []
@@ -10132,6 +12886,10 @@ class AstroStackerWindow(QMainWindow):
         self.auto_stack_accepted: int = 0
         self.auto_stack_rejected: int = 0
         self.alpaca_camera_dialog: Optional[AlpacaCameraDialog] = None
+        self.auto_plate_solve_dialog: Optional[AutoPlateSolveDialog] = None
+        self.plate_solve_dialog: Optional[PlateSolveDialog] = None
+        self.cedar_plate_solve_dialog: Optional[CedarPlateSolveDialog] = None
+        self.astap_plate_solve_dialog: Optional[AstapPlateSolveDialog] = None
 
         self._build_ui()
         self._build_menu()
@@ -10273,6 +13031,28 @@ class AstroStackerWindow(QMainWindow):
         self.camera_control_action.triggered.connect(self.show_alpaca_camera_dialog)
         self.camera_menu.addAction(self.camera_control_action)
 
+        self.plate_menu = self.menuBar().addMenu("Plate")
+        self.auto_plate_solve_action = QAction("Plate solve Auto…", self)
+        self.auto_plate_solve_action.triggered.connect(self.show_auto_plate_solve_dialog)
+        self.plate_menu.addAction(self.auto_plate_solve_action)
+        self.plate_menu.addSeparator()
+        self.plate_solve_action = QAction("Plate solve with Tetra3…", self)
+        self.plate_solve_action.triggered.connect(self.show_plate_solve_dialog)
+        self.plate_menu.addAction(self.plate_solve_action)
+        self.cedar_plate_solve_action = QAction("Plate solve with CEDAR…", self)
+        self.cedar_plate_solve_action.triggered.connect(self.show_cedar_plate_solve_dialog)
+        self.plate_menu.addAction(self.cedar_plate_solve_action)
+        self.astap_plate_solve_action = QAction("Plate solve with ASTAP CLI…", self)
+        self.astap_plate_solve_action.triggered.connect(self.show_astap_plate_solve_dialog)
+        self.plate_menu.addAction(self.astap_plate_solve_action)
+        self.plate_menu.addSeparator()
+        self.annotate_plate_catalog_action = QAction("Annotate catalog objects", self)
+        self.annotate_plate_catalog_action.triggered.connect(self.annotate_plate_catalog)
+        self.plate_menu.addAction(self.annotate_plate_catalog_action)
+        self.clear_plate_annotations_action = QAction("Clear object labels", self)
+        self.clear_plate_annotations_action.triggered.connect(self.clear_plate_annotations)
+        self.plate_menu.addAction(self.clear_plate_annotations_action)
+
         self.help_menu = self.menuBar().addMenu("Nápověda")
         help_menu = self.help_menu
 
@@ -10312,6 +13092,180 @@ class AstroStackerWindow(QMainWindow):
         self.alpaca_camera_dialog.show()
         self.alpaca_camera_dialog.raise_()
         self.alpaca_camera_dialog.activateWindow()
+
+    def current_plate_solve_source(self) -> Optional[np.ndarray]:
+        source = self.preview_override if self.preview_override is not None else self.linear_result
+        if source is None:
+            return None
+        return np.asarray(source, dtype=np.float32)
+
+    def current_plate_solve_source_path(self) -> Optional[str]:
+        if self.preview_override is not None and self.preview_override_path:
+            return str(self.preview_override_path)
+        return None
+
+    def show_plate_solve_dialog(self):
+        if not hasattr(self, "plate_solve_dialog") or self.plate_solve_dialog is None:
+            self.plate_solve_dialog = PlateSolveDialog(self)
+        self.plate_solve_dialog.show()
+        self.plate_solve_dialog.raise_()
+        self.plate_solve_dialog.activateWindow()
+
+    def show_auto_plate_solve_dialog(self):
+        if not hasattr(self, "auto_plate_solve_dialog") or self.auto_plate_solve_dialog is None:
+            self.auto_plate_solve_dialog = AutoPlateSolveDialog(self)
+        self.auto_plate_solve_dialog.show()
+        self.auto_plate_solve_dialog.raise_()
+        self.auto_plate_solve_dialog.activateWindow()
+
+    def show_cedar_plate_solve_dialog(self):
+        if not hasattr(self, "cedar_plate_solve_dialog") or self.cedar_plate_solve_dialog is None:
+            self.cedar_plate_solve_dialog = CedarPlateSolveDialog(self)
+        self.cedar_plate_solve_dialog.show()
+        self.cedar_plate_solve_dialog.raise_()
+        self.cedar_plate_solve_dialog.activateWindow()
+
+    def show_astap_plate_solve_dialog(self):
+        if not hasattr(self, "astap_plate_solve_dialog") or self.astap_plate_solve_dialog is None:
+            self.astap_plate_solve_dialog = AstapPlateSolveDialog(self)
+        self.astap_plate_solve_dialog.show()
+        self.astap_plate_solve_dialog.raise_()
+        self.astap_plate_solve_dialog.activateWindow()
+
+    def set_plate_solve_result(self, result: Dict[str, Any], backend: str):
+        source = self.current_plate_solve_source()
+        if source is None:
+            return
+        solved = (
+            result.get("RA") is not None
+            and result.get("Dec") is not None
+            and (result.get("FOV") is not None or result.get("SolvedFOV") is not None)
+        )
+        if not solved:
+            return
+        stored = dict(result)
+        stored["_solver_backend"] = backend
+        if str(backend).lower() == "astap" and stored.get("Roll") is not None:
+            try:
+                stored["_annotation_roll"] = (float(stored["Roll"]) + 180.0) % 360.0
+            except Exception:
+                pass
+        self.last_plate_solve_result = stored
+        self.last_plate_solve_source_shape = tuple(int(v) for v in source.shape[:2])
+        self.last_plate_solve_source_path = self.current_plate_solve_source_path()
+
+    def annotate_plate_catalog(self):
+        source = self.current_plate_solve_source()
+        if source is None:
+            QMessageBox.information(
+                self,
+                "Plate",
+                "Open or stack an image first." if self.language == "en" else "Nejdříve otevři nebo slož snímek.",
+            )
+            return
+        if self.last_plate_solve_result is None or self.last_plate_solve_source_shape != tuple(source.shape[:2]):
+            QMessageBox.information(
+                self,
+                "Plate",
+                "Run plate solving for the current image first."
+                if self.language == "en"
+                else "Nejdříve proveď plate solving aktuálního snímku.",
+            )
+            return
+        catalog = load_plate_object_catalog()
+        if not catalog:
+            QMessageBox.information(
+                self,
+                "Plate",
+                "Local catalog catalogs/messier_ngc.csv was not found."
+                if self.language == "en"
+                else "Lokální katalog catalogs/messier_ngc.csv nebyl nalezen.",
+            )
+            return
+        h, w = tuple(int(v) for v in source.shape[:2])
+        annotations: List[Tuple[float, float, str, str]] = []
+        for obj in catalog:
+            projected = project_catalog_object_to_image(obj, self.last_plate_solve_result, (h, w))
+            if projected is None:
+                continue
+            x, y = projected
+            label = obj.name
+            annotations.append((x, y, label, obj.catalog))
+        annotations.sort(key=lambda item: (item[1], item[0], item[2]))
+        max_labels = 80
+        self.plate_catalog_annotations = annotations[:max_labels]
+        self.plate_catalog_annotation_shape = (h, w)
+        self.update_preview()
+        count = len(self.plate_catalog_annotations)
+        self.status_label.setText(
+            f"Annotated {count} catalog objects."
+            if self.language == "en"
+            else f"Popisky katalogu: {count} objektů."
+        )
+
+    def clear_plate_annotations(self):
+        self.plate_catalog_annotations = []
+        self.plate_catalog_annotation_shape = None
+        if hasattr(self, "image_label"):
+            self.image_label.set_overlay_labels([], (1, 1))
+        self.update_preview()
+        self.status_label.setText(
+            "Object labels cleared." if self.language == "en" else "Popisky objektů byly zrušeny."
+        )
+
+    def draw_plate_annotations_on_visual(self, image: np.ndarray, source_shape: Tuple[int, int]) -> np.ndarray:
+        annotations = getattr(self, "plate_catalog_annotations", [])
+        annotation_shape = getattr(self, "plate_catalog_annotation_shape", None)
+        if not annotations or annotation_shape != tuple(source_shape):
+            return image
+        arr = np.ascontiguousarray(image.copy())
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            return image
+        h, w = arr.shape[:2]
+        source_h, source_w = int(source_shape[0]), int(source_shape[1])
+        if source_h <= 0 or source_w <= 0:
+            return image
+        max_value = 65535 if arr.dtype == np.uint16 else 255
+        font_scale = max(0.45, min(1.25, min(w, h) / 1800.0))
+        thickness = max(1, int(round(font_scale * 2.0)))
+        cross = max(7, int(round(min(w, h) / 260.0)))
+        for x0, y0, label, catalog in annotations:
+            x = int(round(float(x0) / max(1.0, float(source_w - 1)) * float(w - 1)))
+            y = int(round(float(y0) / max(1.0, float(source_h - 1)) * float(h - 1)))
+            if x < -cross or y < -cross or x >= w + cross or y >= h + cross:
+                continue
+            text = str(label)
+            color = (
+                (max_value, int(max_value * 0.82), int(max_value * 0.18))
+                if str(catalog).upper() == "MESSIER"
+                else (int(max_value * 0.28), int(max_value * 0.82), max_value)
+            )
+            shadow = (0, 0, 0)
+            cv2.line(arr, (x - cross, y), (x + cross, y), color, thickness, cv2.LINE_AA)
+            cv2.line(arr, (x, y - cross), (x, y + cross), color, thickness, cv2.LINE_AA)
+            text_x = min(max(4, x + cross + 4), max(4, w - 8))
+            text_y = min(max(16, y - cross), max(16, h - 6))
+            cv2.putText(
+                arr,
+                text,
+                (text_x + 1, text_y + 1),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                shadow,
+                thickness + 2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                arr,
+                text,
+                (text_x, text_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                color,
+                thickness,
+                cv2.LINE_AA,
+            )
+        return arr
 
     def _build_ui(self):
         root = QWidget()
@@ -10438,6 +13392,22 @@ class AstroStackerWindow(QMainWindow):
         self.stack_combo.addItem("Medián", "median")
         self.stack_combo.setCurrentIndex(self.stack_combo.findData("median"))
 
+        self.engine_combo = ArrowComboBox()
+        self.engine_combo.setMinimumContentsLength(18)
+        self.engine_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.engine_combo.addItem("Klasický", "classic")
+        self.engine_combo.addItem("Fast Engine", "fast")
+        self.engine_combo.setCurrentIndex(0)
+
+        self.fast_engine_rejection_combo = ArrowComboBox()
+        self.fast_engine_rejection_combo.setMinimumContentsLength(18)
+        self.fast_engine_rejection_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.fast_engine_rejection_combo.addItem("Auto (ESD od 25 snímků)", "auto")
+        self.fast_engine_rejection_combo.addItem("Winsorized sigma clipping", "winsorized")
+        self.fast_engine_rejection_combo.addItem("Generalized ESD", "esd")
+        self.fast_engine_rejection_combo.setEnabled(False)
+        self.engine_combo.currentIndexChanged.connect(self.on_engine_changed)
+
         self.max_images_spin = ArrowSpinBox()
         self.max_images_spin.setRange(0, 100000)
         self.max_images_spin.setValue(0)
@@ -10533,6 +13503,10 @@ class AstroStackerWindow(QMainWindow):
         self.satellite_trail_check.setChecked(False)
         self.satellite_trail_check.setToolTip(self.tr_ui("satellite_trail_tooltip"))
 
+        self.save_alignment_check = QCheckBox("Použít cache alignmentu")
+        self.save_alignment_check.setChecked(False)
+        self.save_alignment_check.setToolTip(self.tr_ui("save_alignment_tooltip"))
+
         self.bayer_combo = ArrowComboBox()
         self.bayer_combo.setMinimumContentsLength(20)
         self.bayer_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -10608,6 +13582,7 @@ class AstroStackerWindow(QMainWindow):
         self.setting_tab, setting_tab_layout, setting_form = make_left_tab("tab_setting")
         self.stars_alignment_tab, stars_alignment_tab_layout, stars_alignment_form = make_left_tab("tab_stars_alignment")
         self.comet_alignment_tab, comet_alignment_tab_layout, comet_alignment_form = make_left_tab("tab_comet_alignment")
+        stars_alignment_form.setVerticalSpacing(10)
 
         self.metadata_title = QLabel("Metadata")
         self.metadata_title.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 8px;")
@@ -10666,7 +13641,9 @@ class AstroStackerWindow(QMainWindow):
         theme_row.addStretch(1)
         add_setting_layout_row("Motiv", theme_row)
         add_setting_row("Zarovnání", self.align_combo)
+        add_setting_row("Engine", self.engine_combo)
         add_setting_row("Skládání", self.stack_combo)
+        add_setting_row("Odmítání", self.fast_engine_rejection_combo)
         add_setting_row("Max. snímků", self.max_images_spin)
         add_setting_row("", self.fit_only_check)
         add_setting_row("Sigma", self.sigma_spin)
@@ -10690,6 +13667,7 @@ class AstroStackerWindow(QMainWindow):
         add_stars_row("Ignorovat okraj", self.star_border_margin_spin, advanced=True)
         add_stars_row("", self.strict_star_filter_check)
         add_stars_row("", self.satellite_trail_check, advanced=True)
+        add_stars_row("", self.save_alignment_check)
 
         add_comet_row("Max. pohyb komety", self.max_comet_shift_spin, advanced=True)
         add_comet_row("", self.comet_refine_check, advanced=True)
@@ -11630,6 +14608,88 @@ class AstroStackerWindow(QMainWindow):
         slider.sliderReleased.connect(self._preview_slider_released)
         slider.valueChanged.connect(self.schedule_preview_update)
 
+    def persistent_state_path(self) -> Path:
+        location = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
+        if location:
+            return Path(location) / "state.json"
+        if os.name == "nt":
+            base = (
+                os.environ.get("LOCALAPPDATA")
+                or os.environ.get("APPDATA")
+                or str(Path.home() / "AppData" / "Local")
+            )
+            return Path(base) / "AstroStacker" / "state.json"
+        return Path.home() / ".config" / "AstroStacker" / "state.json"
+
+    def read_persistent_state(self) -> Dict[str, Any]:
+        path = self.persistent_state_path()
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception as exc:
+            log_debug(f"Persistent state read failed from {path}: {exc}")
+        return {}
+
+    def write_persistent_state(self, updates: Dict[str, Any]) -> None:
+        path = self.persistent_state_path()
+        try:
+            data = self.read_persistent_state()
+            data.update(updates)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(path)
+        except Exception as exc:
+            log_debug(f"Persistent state write failed to {path}: {exc}")
+
+    def load_last_folder_path(self) -> Optional[Path]:
+        candidates = [
+            qsettings_text(self.settings_store, "last_folder", ""),
+            str(self.read_persistent_state().get("last_folder") or ""),
+        ]
+        for raw in candidates:
+            if not raw:
+                continue
+            try:
+                path = Path(raw).expanduser()
+                if path.is_dir():
+                    return path
+            except Exception:
+                continue
+        return None
+
+    def save_last_folder_path(self, folder: Path) -> None:
+        try:
+            path = Path(folder).expanduser()
+            if not path.is_dir():
+                return
+            text = str(path)
+            self.last_folder_path = path
+            self.settings_store.setValue("last_folder", text)
+            self.settings_store.sync()
+            self.write_persistent_state({"last_folder": text})
+        except Exception as exc:
+            log_debug(f"Saving last folder failed: {exc}")
+
+    def folder_dialog_start_dir(self) -> str:
+        candidates = [
+            self.folder,
+            getattr(self, "last_folder_path", None),
+            self.load_last_folder_path(),
+        ]
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                path = Path(candidate).expanduser()
+                if path.is_dir():
+                    return str(path)
+            except Exception:
+                continue
+        return str(Path.home())
+
     def recent_image_paths(self) -> List[Path]:
         value = self.settings_store.value("recent_images", [])
         if isinstance(value, str):
@@ -11653,6 +14713,7 @@ class AstroStackerWindow(QMainWindow):
 
     def save_recent_image_paths(self, paths: List[Path]):
         self.settings_store.setValue("recent_images", [str(path) for path in paths[:10]])
+        self.settings_store.sync()
         self.update_recent_images_menu()
 
     def add_recent_image_path(self, path: Path):
@@ -12821,9 +15882,14 @@ class AstroStackerWindow(QMainWindow):
             )
 
     def choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, self.tr_ui("choose_images_folder"))
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            self.tr_ui("choose_images_folder"),
+            self.folder_dialog_start_dir(),
+        )
         if folder:
             self.folder = Path(folder)
+            self.save_last_folder_path(self.folder)
             self.folder_label.setText(f"{self.tr_ui('folder_prefix')}: {self.folder}")
             count = len([p for p in self.folder.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS])
             self.status_label.setText(self.tr_ui("found_images").format(count=count))
@@ -12891,10 +15957,15 @@ class AstroStackerWindow(QMainWindow):
         if self.auto_stack_worker is not None:
             return
         if self.folder is None:
-            folder = QFileDialog.getExistingDirectory(self, self.tr_ui("choose_images_folder"))
+            folder = QFileDialog.getExistingDirectory(
+                self,
+                self.tr_ui("choose_images_folder"),
+                self.folder_dialog_start_dir(),
+            )
             if not folder:
                 return
             self.folder = Path(folder)
+            self.save_last_folder_path(self.folder)
             self.folder_label.setText(f"{self.tr_ui('folder_prefix')}: {self.folder}")
 
         self.auto_stack_active = True
@@ -13534,6 +16605,7 @@ class AstroStackerWindow(QMainWindow):
             "comet_refine_check": "comet_refine",
             "strict_star_filter_check": "strict_stars",
             "satellite_trail_check": "satellite_trail_filter",
+            "save_alignment_check": "save_alignment",
             "comet_select_btn": "mark_comet_start",
             "comet_end_btn": "mark_comet_end",
             "clear_comet_marks_btn": "clear_comet_marks",
@@ -13593,6 +16665,8 @@ class AstroStackerWindow(QMainWindow):
             self.mosaic_mode_check.setToolTip(self.tr_ui("mosaic_mode_tooltip"))
         if hasattr(self, "satellite_trail_check"):
             self.satellite_trail_check.setToolTip(self.tr_ui("satellite_trail_tooltip"))
+        if hasattr(self, "save_alignment_check"):
+            self.save_alignment_check.setToolTip(self.tr_ui("save_alignment_tooltip"))
         if hasattr(self, "max_comet_shift_spin"):
             self.max_comet_shift_spin.setToolTip(self.tr_ui("max_comet_tooltip"))
         if hasattr(self, "comet_refine_check"):
@@ -13651,7 +16725,7 @@ class AstroStackerWindow(QMainWindow):
 
         menu_texts = {
             "cz": {
-                "file_menu": "Soubor", "view_menu": "Zobrazení", "auto_stack_menu": "Live stack", "camera_menu": "Camera", "help_menu": "Nápověda",
+                "file_menu": "Soubor", "view_menu": "Zobrazení", "auto_stack_menu": "Live stack", "camera_menu": "Camera", "plate_menu": "Plate", "help_menu": "Nápověda",
                 "open_action": "Vybrat složku…", "open_image_action": "Otevřít obrázek…",
                 "recent_images_menu": "Nedávné obrázky",
                 "clear_recent_images_action": "Smazat historii",
@@ -13669,9 +16743,15 @@ class AstroStackerWindow(QMainWindow):
                 "auto_stack_reject_action": "Odmítat odlehlé pixely (sigma)",
                 "auto_stack_reject_elongated_action": "Odmítat protažené hvězdy",
                 "camera_control_action": "ASCOM Alpaca kamery…",
+                "auto_plate_solve_action": "Plate solve Auto…",
+                "plate_solve_action": "Plate solve pomocí Tetra3…",
+                "cedar_plate_solve_action": "Plate solve pomocí CEDAR…",
+                "astap_plate_solve_action": "Plate solve pomocí ASTAP CLI…",
+                "annotate_plate_catalog_action": "Popisky katalogových objektů",
+                "clear_plate_annotations_action": "Smazat popisky objektů",
             },
             "en": {
-                "file_menu": "File", "view_menu": "View", "auto_stack_menu": "Live stack", "camera_menu": "Camera", "help_menu": "Help",
+                "file_menu": "File", "view_menu": "View", "auto_stack_menu": "Live stack", "camera_menu": "Camera", "plate_menu": "Plate", "help_menu": "Help",
                 "open_action": "Choose folder…", "open_image_action": "Open image…",
                 "recent_images_menu": "Recent images",
                 "clear_recent_images_action": "Clear history",
@@ -13689,6 +16769,12 @@ class AstroStackerWindow(QMainWindow):
                 "auto_stack_reject_action": "Reject outliers (sigma)",
                 "auto_stack_reject_elongated_action": "Reject elongated stars",
                 "camera_control_action": "ASCOM Alpaca cameras…",
+                "auto_plate_solve_action": "Plate solve Auto…",
+                "plate_solve_action": "Plate solve with Tetra3…",
+                "cedar_plate_solve_action": "Plate solve with CEDAR…",
+                "astap_plate_solve_action": "Plate solve with ASTAP CLI…",
+                "annotate_plate_catalog_action": "Annotate catalog objects",
+                "clear_plate_annotations_action": "Clear object labels",
             },
         }
         for attr, text in menu_texts[self.language].items():
@@ -13724,6 +16810,8 @@ class AstroStackerWindow(QMainWindow):
             "Režim": "ui_mode", "Mode": "ui_mode",
             "Zarovnání": "align", "Alignment": "align",
             "Skládání": "stacking", "Stacking": "stacking",
+            "Engine": "engine",
+            "Odmítání": "rejection", "Rejection": "rejection",
             "Max. snímků": "max_images", "Max. frames": "max_images",
             "CPU procesy": "cpu_processes", "CPU processes": "cpu_processes",
             "Ponechat": "keep", "Keep": "keep",
@@ -13822,6 +16910,19 @@ class AstroStackerWindow(QMainWindow):
                 "<li><b>Remove gradient</b> is intended mainly for smooth light-pollution gradients around galaxies. Use it carefully with large nebulae, where faint real structures can be mistaken for background.</li>"
                 "<li>The L/R/G/B histogram includes a subtle 0-100 brightness ruler.</li>"
                 "</ul>"
+                "<h3>Plate solving and catalog labels</h3>"
+                "<ul>"
+                "<li>The <b>Plate</b> menu provides offline plate solving through <b>Auto</b>, <b>CEDAR</b>, <b>ASTAP CLI</b>, and <b>Tetra3</b>.</li>"
+                "<li><b>Auto</b> tries CEDAR first, then ASTAP CLI, then Tetra3, and stops after the first successful solution. This is usually the best starting point.</li>"
+                "<li><b>CEDAR</b> and <b>Tetra3</b> use local .npz databases. They are fast when the database matches the image field of view, but small FOV fields may require a custom database.</li>"
+                "<li><b>ASTAP CLI</b> uses an external ASTAP command-line solver and its selected database, for example d50. It automatically tries the entered FOV and nearby -10%, +10%, -30%, and +30% values.</li>"
+                "<li>Solver dialogs remember the last used FOV, database paths, CEDAR folder, ASTAP CLI path, timeout, and related settings.</li>"
+                "<li>For plate solving, the image is internally converted to a monochrome solver image. Opened FIT files can be passed directly to ASTAP so it can use their original header.</li>"
+                "<li>Successful solutions show RA, Dec, roll, FOV, pixel scale, processing time, and diagnostic information. RA/Dec are shown in both decimal degrees and standard astronomical notation.</li>"
+                "<li><b>Annotate catalog objects</b> overlays known catalog objects that fall inside the solved field. The bundled local catalog contains Messier, NGC, IC, and Sharpless objects.</li>"
+                "<li>Catalog labels are drawn into PNG/JPG/TIFF exports. FITS/XISF exports remain clean linear data without visual labels.</li>"
+                "<li><b>Clear object labels</b> removes the overlay from the preview.</li>"
+                "</ul>"
                 "<h3>Export</h3>"
                 "<ul>"
                 "<li><b>FITS/XISF</b> export stays linear and does not bake in the visual stretch.</li>"
@@ -13886,6 +16987,19 @@ class AstroStackerWindow(QMainWindow):
                 "<li><b>Výběr / Select crop</b> umožní natáhnout obdélník přímo v náhledu. Vybraná oblast zůstane a vše mimo ni se odstraní.</li>"
                 "<li><b>Odstranit gradient</b> je určené hlavně pro hladké světelné gradienty okolo galaxií. Používej opatrně u rozsáhlých mlhovin, kde může za pozadí považovat reálné slabé struktury.</li>"
                 "<li>Histogram L/R/G/B obsahuje jemné pravítko jasu 0-100.</li>"
+                "</ul>"
+                "<h3>Plate solving a katalogové popisky</h3>"
+                "<ul>"
+                "<li>Menu <b>Plate</b> nabízí offline plate solving pomocí režimů <b>Auto</b>, <b>CEDAR</b>, <b>ASTAP CLI</b> a <b>Tetra3</b>.</li>"
+                "<li><b>Auto</b> zkusí nejdříve CEDAR, potom ASTAP CLI a nakonec Tetra3. Zastaví se při prvním úspěšném řešení. Obvykle je to nejlepší výchozí volba.</li>"
+                "<li><b>CEDAR</b> a <b>Tetra3</b> používají lokální .npz databáze. Jsou rychlé, pokud databáze odpovídá zornému poli snímku, ale pro menší FOV může být potřeba vlastní databáze.</li>"
+                "<li><b>ASTAP CLI</b> používá externí příkazový solver ASTAP a zvolenou databázi, například d50. Automaticky vyzkouší zadané FOV a blízké hodnoty -10 %, +10 %, -30 % a +30 %.</li>"
+                "<li>Okna solverů si pamatují poslední FOV, cesty k databázím, složku CEDAR, cestu k ASTAP CLI, timeout a související nastavení.</li>"
+                "<li>Pro plate solving se snímek interně převede na monochromatický obraz pro solver. Otevřené FIT soubory lze u ASTAP předat přímo, aby mohl použít jejich původní hlavičku.</li>"
+                "<li>Úspěšné řešení zobrazí RA, Dec, roll, FOV, měřítko v arcsec/px, čas zpracování a diagnostické informace. RA/Dec jsou zobrazené v desetinných stupních i v běžném astronomickém zápisu.</li>"
+                "<li><b>Popisky katalogových objektů</b> překreslí do náhledu známé katalogové objekty, které leží ve vyřešeném poli. Přibalený lokální katalog obsahuje Messier, NGC, IC a Sharpless objekty.</li>"
+                "<li>Katalogové popisky se vykreslí do PNG/JPG/TIFF exportu. FITS/XISF export zůstává čistý lineární obraz bez vizuálních popisků.</li>"
+                "<li><b>Smazat popisky objektů</b> odstraní překryv z náhledu.</li>"
                 "</ul>"
                 "<h3>Export</h3>"
                 "<ul>"
@@ -13954,6 +17068,71 @@ class AstroStackerWindow(QMainWindow):
             self.stack_combo.setItemData(self.stack_combo.count() - 1, text, Qt.ToolTipRole)
         self.stack_combo.setCurrentIndex(max(0, self.stack_combo.findData(stack_data)))
         self.stack_combo.blockSignals(False)
+        self.refresh_engine_labels()
+
+    def refresh_engine_labels(self):
+        if not hasattr(self, "engine_combo"):
+            return
+        cz = self.language != "en"
+        engine_data = self.engine_combo.currentData()
+        items = ([("Klasický", "classic"), ("Fast Engine", "fast")] if cz
+                 else [("Classic", "classic"), ("Fast Engine", "fast")])
+        self.engine_combo.blockSignals(True)
+        self.engine_combo.clear()
+        for text, data in items:
+            self.engine_combo.addItem(text, data)
+        self.engine_combo.setCurrentIndex(max(0, self.engine_combo.findData(engine_data)))
+        self.engine_combo.blockSignals(False)
+        rej_data = self.fast_engine_rejection_combo.currentData()
+        rej_items = ([("Auto (ESD od 25 snímků)", "auto"), ("Winsorized sigma clipping", "winsorized"), ("Generalized ESD", "esd")] if cz
+                     else [("Auto (ESD from 25 frames)", "auto"), ("Winsorized sigma clipping", "winsorized"), ("Generalized ESD", "esd")])
+        self.fast_engine_rejection_combo.blockSignals(True)
+        self.fast_engine_rejection_combo.clear()
+        for text, data in rej_items:
+            self.fast_engine_rejection_combo.addItem(text, data)
+        self.fast_engine_rejection_combo.setCurrentIndex(max(0, self.fast_engine_rejection_combo.findData(rej_data)))
+        self.fast_engine_rejection_combo.blockSignals(False)
+        ok, detail = fast_engine_status()
+        if cz:
+            tip = ("Fast Engine: kvalita a hvězdy se měří přímo na CFA datech, "
+                   "registrace jen ze souřadnic hvězd a skládání po dlaždicích v RAM bez mezisouborů "
+                   "(kosmetika, VNG debayering a Keys interpolace v jednom průchodu, vážený průměr). "
+                   "Pro FIT/FITS Bayer i mono light snímky; Dark/Flat/Bias musí být 2D mastery. "
+                   "Kometa, kalibrační režim a mozaika se automaticky skládají klasicky. "
+                   "Sigma = kappa dole, horní kappa je o 0,5 nižší. Volba GPU přesune odmítání na CUDA/Metal.")
+            if not ok:
+                tip += f"\n\nNení k dispozici: {detail}\nNainstaluj: pip install numba scipy psutil a vlož složku fast_engine vedle programu."
+            rej_tip = ("Auto: Generalized ESD od 25 snímků (nejnižší šum, pomalejší), jinak Winsorized. "
+                       "Winsorized je zhruba dvakrát rychlejší a vyřadí víc vzorků.")
+        else:
+            tip = ("Fast Engine: quality and stars are measured on CFA data, "
+                   "registration uses star coordinates only and stacking runs tile by tile in RAM without "
+                   "intermediate files (cosmetic correction, VNG debayering and Keys interpolation in one pass, "
+                   "weighted mean). For FIT/FITS Bayer and mono lights; Dark/Flat/Bias must be 2D masters. "
+                   "Comet, calibration and mosaic modes fall back to the classic engine. "
+                   "Sigma = low kappa, high kappa is 0.5 lower. The GPU option moves rejection to CUDA/Metal.")
+            if not ok:
+                tip += f"\n\nNot available: {detail}\nInstall: pip install numba scipy psutil and put the fast_engine folder next to the program."
+            rej_tip = ("Auto: Generalized ESD from 25 frames (lowest noise, slower), Winsorized otherwise. "
+                       "Winsorized is about twice as fast and rejects more samples.")
+        self.engine_combo.setToolTip(tip)
+        self.fast_engine_rejection_combo.setToolTip(rej_tip)
+        self.on_engine_changed()
+
+    def on_engine_changed(self, *_args):
+        if not hasattr(self, "engine_combo"):
+            return
+        fast = self.engine_combo.currentData() == "fast"
+        self.stack_combo.setEnabled(not fast)
+        self.fast_engine_rejection_combo.setEnabled(fast)
+        if fast:
+            ok, detail = fast_engine_status()
+            if ok:
+                start_fast_engine_warmup()
+            elif hasattr(self, "status_label"):
+                self.status_label.setText(
+                    f"Fast Engine není k dispozici: {detail}" if self.language != "en"
+                    else f"Fast Engine is not available: {detail}")
 
     def refresh_bayer_labels(self):
         if not hasattr(self, "bayer_combo"):
@@ -14204,6 +17383,8 @@ class AstroStackerWindow(QMainWindow):
                 "use_multiprocessing": self.mp_check.isChecked(),
                 "process_mode": self.process_mode_combo.currentData() if hasattr(self, "process_mode_combo") else "auto",
                 "use_gpu": self.gpu_check.isChecked(),
+                "engine": self.engine_combo.currentData() if hasattr(self, "engine_combo") else "classic",
+                "fast_engine_rejection": self.fast_engine_rejection_combo.currentData() if hasattr(self, "fast_engine_rejection_combo") else "auto",
                 "completion_sound": self.completion_sound_check.isChecked() if hasattr(self, "completion_sound_check") else True,
                 "ui_mode": self.ui_mode_combo.currentData() if hasattr(self, "ui_mode_combo") else "advanced",
                 "processes": self.processes_spin.value(),
@@ -14221,6 +17402,7 @@ class AstroStackerWindow(QMainWindow):
                 "star_border_margin": self.star_border_margin_spin.value(),
                 "strict_star_filter": self.strict_star_filter_check.isChecked(),
                 "satellite_trail_filter": self.satellite_trail_check.isChecked() if hasattr(self, "satellite_trail_check") else False,
+                "save_alignment_metadata": self.save_alignment_check.isChecked() if hasattr(self, "save_alignment_check") else False,
                 "bayer_pattern": self.bayer_combo.currentData(),
             },
             "stretch": {
@@ -14291,6 +17473,14 @@ class AstroStackerWindow(QMainWindow):
         if hasattr(self, "process_mode_combo"):
             set_combo_by_data(self.process_mode_combo, stack.get("process_mode", "auto"))
         set_check(self.gpu_check, "use_gpu", stack)
+        if hasattr(self, "engine_combo"):
+            engine_value = stack.get("engine", "classic")
+            if engine_value == "fulgur":  # profiles saved by the first 3.1 build
+                engine_value = "fast"
+            set_combo_by_data(self.engine_combo, engine_value)
+            set_combo_by_data(self.fast_engine_rejection_combo,
+                              stack.get("fast_engine_rejection", stack.get("fulgur_rejection", "auto")))
+            self.on_engine_changed()
         if hasattr(self, "completion_sound_check"):
             set_check(self.completion_sound_check, "completion_sound", stack)
         if hasattr(self, "ui_mode_combo"):
@@ -14315,6 +17505,8 @@ class AstroStackerWindow(QMainWindow):
         set_check(self.strict_star_filter_check, "strict_star_filter", stack)
         if hasattr(self, "satellite_trail_check"):
             set_check(self.satellite_trail_check, "satellite_trail_filter", stack)
+        if hasattr(self, "save_alignment_check"):
+            set_check(self.save_alignment_check, "save_alignment_metadata", stack)
         set_combo_by_data(self.bayer_combo, stack.get("bayer_pattern", "auto"))
 
         set_slider(self.black_slider, "black", stretch)
@@ -14456,6 +17648,7 @@ class AstroStackerWindow(QMainWindow):
             star_border_margin=self.star_border_margin_spin.value(),
             strict_star_filter=self.strict_star_filter_check.isChecked(),
             satellite_trail_filter=self.satellite_trail_check.isChecked() if hasattr(self, "satellite_trail_check") else False,
+            save_alignment_metadata=self.save_alignment_check.isChecked() if hasattr(self, "save_alignment_check") else False,
             bayer_pattern=self.bayer_combo.currentData(),
             max_comet_shift=self.max_comet_shift_spin.value(),
             comet_refine=self.comet_refine_check.isChecked(),
@@ -14470,6 +17663,8 @@ class AstroStackerWindow(QMainWindow):
             dark_frame_path=str(self.dark_frame_path) if self.dark_frame_path else None,
             source_folder=str(self.folder) if self.folder else None,
             use_gpu=self.gpu_check.isChecked(),
+            engine=self.engine_combo.currentData() if hasattr(self, "engine_combo") else "classic",
+            fast_engine_rejection=self.fast_engine_rejection_combo.currentData() if hasattr(self, "fast_engine_rejection_combo") else "auto",
             language=self.language,
         )
 
@@ -14510,6 +17705,7 @@ class AstroStackerWindow(QMainWindow):
         self.update_zoom_status_label()
         if hasattr(self, "image_label"):
             self.image_label.set_overlay_markers([], (1, 1))
+            self.image_label.set_overlay_labels([], (1, 1))
             self.image_label.set_marking_mode(False)
             self.image_label.setPixmap(QPixmap())
             self.image_label.setText(self.tr_ui("starting"))
@@ -14691,7 +17887,9 @@ class AstroStackerWindow(QMainWindow):
         if hasattr(self, "stack_start_time"):
             elapsed = time.perf_counter() - float(self.stack_start_time)
             LAST_STACK_SELECTION["total_processing_time"] = elapsed
-        if result is not None:
+        if result is not None and LAST_STACK_SELECTION.get("fast_engine_peak_rss"):
+            LAST_STACK_SELECTION["estimated_used_ram_bytes"] = int(LAST_STACK_SELECTION["fast_engine_peak_rss"])
+        elif result is not None:
             used_count = len(LAST_STACK_SELECTION.get("used_paths", [])) or 1
             mode = self.current_stack_settings().stack_mode
             LAST_STACK_SELECTION["estimated_used_ram_bytes"] = int(
@@ -15372,6 +18570,7 @@ class AstroStackerWindow(QMainWindow):
         if not hasattr(self, "image_label") or self.linear_result is not None or self.preview_override is not None:
             return
         self.image_label.set_overlay_markers([], (1, 1))
+        self.image_label.set_overlay_labels([], (1, 1))
 
         intro_path = bundled_file_path("AstroStacker_intro.png")
         if intro_path is None:
@@ -15503,6 +18702,7 @@ class AstroStackerWindow(QMainWindow):
         # Značky komety se kreslí jako vektorová vrstva nad pixmapou. Při zoomu
         # tak zůstávají hladké a tenké místo zvětšování rastrových pixelů.
         overlay_markers = []
+        overlay_labels = []
         if self.preview_source_shape is not None:
             h0, w0 = self.preview_source_shape
             preview_path = self.preview_override_path
@@ -15533,9 +18733,30 @@ class AstroStackerWindow(QMainWindow):
                         outer_radius = max(11, int(round(28 * marker_scale)))
                         inner_radius = max(5, int(round(12 * marker_scale)))
                         overlay_markers.append((nx, ny, color, outer_radius, inner_radius))
+            annotation_shape = getattr(self, "plate_catalog_annotation_shape", None)
+            annotations = getattr(self, "plate_catalog_annotations", [])
+            if annotations and annotation_shape == (h0, w0):
+                for x0, y0, label, catalog in annotations:
+                    if not (0 <= x0 < w0 and 0 <= y0 < h0):
+                        continue
+                    nx = float(x0) / max(1.0, float(w0 - 1))
+                    ny = float(y0) / max(1.0, float(h0 - 1))
+                    if getattr(self, "flip_horizontal", False):
+                        nx = 1.0 - nx
+                    if getattr(self, "flip_vertical", False):
+                        ny = 1.0 - ny
+                    if rotation == 90:
+                        nx, ny = ny, 1.0 - nx
+                    elif rotation == 180:
+                        nx, ny = 1.0 - nx, 1.0 - ny
+                    elif rotation == 270:
+                        nx, ny = 1.0 - ny, nx
+                    color = (1.0, 0.82, 0.25) if str(catalog).upper() == "MESSIER" else (0.45, 0.85, 1.0)
+                    overlay_labels.append((nx, ny, str(label), color))
 
         self.preview_render_array = np.ascontiguousarray(preview)
         self.image_label.set_overlay_markers(overlay_markers, (preview.shape[1], preview.shape[0]))
+        self.image_label.set_overlay_labels(overlay_labels, (preview.shape[1], preview.shape[0]))
         self.render_preview_pixmap()
         if getattr(self, "pending_ai_denoise_completion_sound", False):
             self.pending_ai_denoise_completion_sound = False
@@ -16573,6 +19794,7 @@ class AstroStackerWindow(QMainWindow):
                     ),
                 )
                 img16_rgb = visual_float_to_uint16(preview)
+                img16_rgb = self.draw_plate_annotations_on_visual(img16_rgb, source.shape[:2])
                 img16_bgr = cv2.cvtColor(img16_rgb, cv2.COLOR_RGB2BGR)
                 ok = cv2.imwrite(filename, img16_bgr)
                 if not ok:
@@ -16609,7 +19831,9 @@ class AstroStackerWindow(QMainWindow):
                         tuple(self.preview_display_limits or ()),
                     ),
                 )
-                Image.fromarray(visual_float_to_uint8(preview)).save(filename)
+                img8_rgb = visual_float_to_uint8(preview)
+                img8_rgb = self.draw_plate_annotations_on_visual(img8_rgb, source.shape[:2])
+                Image.fromarray(img8_rgb).save(filename)
             else:
                 # JPEG ukládáme jako vizuální 8bit náhled se stejnými úpravami jako PNG.
                 stretch_settings = self.current_stretch_settings()
@@ -16641,8 +19865,10 @@ class AstroStackerWindow(QMainWindow):
                         tuple(self.preview_display_limits or ()),
                     ),
                 )
+                img8_rgb = visual_float_to_uint8(preview)
+                img8_rgb = self.draw_plate_annotations_on_visual(img8_rgb, source.shape[:2])
                 Image.fromarray(
-                    visual_float_to_uint8(preview)
+                    img8_rgb
                 ).save(filename, quality=95, subsampling=0, optimize=True)
 
             self.status_label.setText(
@@ -16680,6 +19906,12 @@ class AstroStackerWindow(QMainWindow):
         if self.auto_stack_worker is not None and self.auto_stack_worker.isRunning():
             self.auto_stack_worker.requestInterruption()
             self.auto_stack_worker.wait(3000)
+        try:
+            if self.folder is not None:
+                self.save_last_folder_path(self.folder)
+            self.settings_store.sync()
+        except Exception as exc:
+            log_debug(f"Final settings sync failed: {exc}")
         super().closeEvent(event)
 
 
@@ -16742,8 +19974,38 @@ def create_startup_splash(app: QApplication) -> Optional[QSplashScreen]:
     return splash
 
 
+class AstroStackerApplication(QApplication):
+    def __init__(self, argv: List[str]):
+        super().__init__(argv)
+        self._open_file_callback = None
+        self._queued_open_paths: List[str] = []
+
+    def set_open_file_callback(self, callback):
+        self._open_file_callback = callback
+        # Deliver any queued file-open events that arrived before the
+        # callback was registered (happens on macOS when the OS sends an
+        # AppleEvent before the app finished initializing).
+        if self._queued_open_paths:
+            try:
+                callback(list(self._queued_open_paths))
+            finally:
+                self._queued_open_paths.clear()
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.FileOpen:
+            path = event.file()
+            if path:
+                if self._open_file_callback is not None:
+                    self._open_file_callback([path])
+                else:
+                    # Store path until callback is available.
+                    self._queued_open_paths.append(path)
+            return True
+        return super().event(event)
+
+
 def main():
-    app = QApplication(sys.argv)
+    app = AstroStackerApplication(sys.argv)
     app.setApplicationName("Astro Stacker")
     if hasattr(app, "setApplicationDisplayName"):
         app.setApplicationDisplayName("Astro Stacker")
@@ -16751,10 +20013,14 @@ def main():
     apply_dark_theme(app)
     splash = create_startup_splash(app)
     win = AstroStackerWindow()
+    app.set_open_file_callback(win.open_requested_paths)
     if splash is not None:
         splash.showMessage("Opening main window...", Qt.AlignBottom | Qt.AlignHCenter, QColor("#ffffff"))
         app.processEvents()
     win.showMaximized()
+    startup_paths = [arg for arg in sys.argv[1:] if arg and not str(arg).startswith("-")]
+    if startup_paths:
+        QTimer.singleShot(0, lambda: win.open_requested_paths(startup_paths))
     if splash is not None:
         QTimer.singleShot(3000, lambda: splash.finish(win))
     sys.exit(app.exec())

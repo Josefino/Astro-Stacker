@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 
 ROOT = Path(SPECPATH).resolve().parent
@@ -9,15 +9,19 @@ ROOT = Path(SPECPATH).resolve().parent
 datas = [
     (str(ROOT / "AS_balance_icon.png"), "."),
     (str(ROOT / "AstroStacker_intro.png"), "."),
+    (str(ROOT / "database"), "database"),
     (str(ROOT / "models" / "drunet_color.onnx"), "models"),
     (str(ROOT / "models" / "drunet_gray.onnx"), "models"),
     (str(ROOT / "models" / "cosmic_clarity_stellar.onnx"), "models"),
     (str(ROOT / "models" / "COSMIC_CLARITY_STELLAR_LICENSE.txt"), "models"),
     (str(ROOT / "MANUAL_EN.html"), "Documentation"),
     (str(ROOT / "MANUAL_CZ.html"), "Documentation"),
+    (str(ROOT / "catalogs" / "messier_ngc.csv"), "catalogs"),
+    (str(ROOT / "catalogs" / "OPENNGC_ATTRIBUTION.txt"), "catalogs"),
     (str(ROOT / "AS_Stacker_PI_Plugin" / "AS_Stacker_PI.js"), "AS_Stacker_PI_Plugin"),
     (str(ROOT / "AS_Stacker_PI_Plugin" / "astro_stacker_cli.py"), "AS_Stacker_PI_Plugin"),
     (str(ROOT / "AS_Stacker_PI_Plugin" / "astro_stacker_app.py"), "AS_Stacker_PI_Plugin"),
+    (str(ROOT / "fast_engine"), "AS_Stacker_PI_Plugin/fast_engine"),
     (str(ROOT / "AS_Stacker_PI_Plugin" / "README_INSTALL.txt"), "AS_Stacker_PI_Plugin"),
     (str(ROOT / "AS_Stacker_PI_Plugin" / "requirements.txt"), "AS_Stacker_PI_Plugin"),
     (str(ROOT / "AS_Stacker_PI_Plugin" / "MANUAL_EN.html"), "AS_Stacker_PI_Plugin"),
@@ -34,7 +38,8 @@ hiddenimports = [
     "torch",
     "onnxruntime",
 ]
-for package in ("xisf", "lz4", "zstandard", "onnxruntime"):
+hiddenimports += collect_submodules("fast_engine")
+for package in ("xisf", "lz4", "zstandard", "onnxruntime", "numba", "scipy", "psutil"):
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas
     binaries += package_binaries
@@ -79,8 +84,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Astro Stacker",
         "CFBundleDisplayName": "Astro Stacker",
-        "CFBundleShortVersionString": "3.1",
-        "CFBundleVersion": "310",
+        "CFBundleShortVersionString": "3.3",
+        "CFBundleVersion": "330",
         "NSHighResolutionCapable": True,
     },
 )

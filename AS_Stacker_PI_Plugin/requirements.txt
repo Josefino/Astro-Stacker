@@ -8,3 +8,6 @@ xisf==0.9.6
 lz4
 zstandard
 onnxruntime
+numba
+scipy
+psutil

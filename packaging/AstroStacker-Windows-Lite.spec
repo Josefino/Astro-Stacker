@@ -1,15 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 
 ROOT = Path(SPECPATH).resolve().parent
+VERSION = "3.3"
 
 datas = [
     (str(ROOT / "AS_balance_icon.png"), "."),
     (str(ROOT / "AstroStacker_intro.png"), "."),
+    (str(ROOT / "database"), "database"),
 ]
+for catalog in ("messier_ngc.csv", "OPENNGC_ATTRIBUTION.txt"):
+    catalog_path = ROOT / "catalogs" / catalog
+    if catalog_path.is_file():
+        datas.append((str(catalog_path), "catalogs"))
 for manual in ("MANUAL_EN.html", "MANUAL_CZ.html"):
     manual_path = ROOT / manual
     if not manual_path.is_file():
@@ -25,8 +31,9 @@ hiddenimports = [
     "lz4.frame",
     "zstandard",
 ]
+hiddenimports += collect_submodules("fast_engine")
 
-for package in ("xisf", "lz4", "zstandard"):
+for package in ("xisf", "lz4", "zstandard", "numba", "scipy", "psutil"):
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas
     binaries += package_binaries

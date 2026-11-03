@@ -52,7 +52,10 @@ echo "Installing Astro Stacker dependencies..."
   rawpy \
   xisf \
   PySide6 \
-  onnxruntime
+  onnxruntime \
+  numba \
+  scipy \
+  psutil
 
 echo
 read -r -p "Install optional PyTorch for Apple Metal/MPS GPU stacking? [y/N] " INSTALL_TORCH
@@ -77,7 +80,9 @@ import rawpy
 from xisf import XISF
 from PySide6.QtWidgets import QApplication
 import onnxruntime
-print("Base dependencies and ONNX Runtime OK")
+import numba, scipy, psutil
+import fast_engine
+print("Base dependencies, ONNX Runtime, and Fast Engine OK:", fast_engine.__version__)
 try:
     import torch
     print("PyTorch OK:", torch.__version__)

@@ -13,7 +13,7 @@ set "REDIST_DIR=%PACKAGING%\redist"
 set "VCREDIST=%REDIST_DIR%\vc_redist.x64.exe"
 
 echo ============================================================
-echo Astro Stacker 3.1 Lite - small Windows installer
+echo Astro Stacker 3.3 Fast Lite - small Windows installer
 echo CPU only, without CUDA and AI denoise
 echo ============================================================
 echo.
@@ -23,8 +23,26 @@ if not exist "%ROOT%\astro_stacker_app.py" (
   pause
   exit /b 1
 )
+if not exist "%ROOT%\fast_engine\engine.py" (
+  echo ERROR: Fast Engine source is missing: fast_engine\engine.py
+  echo Copy the complete fast_engine folder next to astro_stacker_app.py.
+  echo The folder must include engine.py, config.py, integration.py, and the other engine modules.
+  echo Expected path: %ROOT%\fast_engine\engine.py
+  pause
+  exit /b 1
+)
 if not exist "%ROOT%\AstroStacker_intro.png" (
   echo ERROR: AstroStacker_intro.png was not found.
+  pause
+  exit /b 1
+)
+if not exist "%ROOT%\catalogs\messier_ngc.csv" (
+  echo ERROR: catalogs\messier_ngc.csv was not found.
+  pause
+  exit /b 1
+)
+if not exist "%ROOT%\catalogs\OPENNGC_ATTRIBUTION.txt" (
+  echo ERROR: catalogs\OPENNGC_ATTRIBUTION.txt was not found.
   pause
   exit /b 1
 )
@@ -112,6 +130,33 @@ if errorlevel 1 (
   echo ERROR: Lite build does not contain AstroStacker_intro.png.
   goto :failed
 )
+if not exist "%DIST%\AstroStacker_Lite\_internal\catalogs\messier_ngc.csv" (
+  echo ERROR: Lite build does not contain catalogs\messier_ngc.csv.
+  goto :failed
+)
+if not exist "%DIST%\AstroStacker_Lite\_internal\catalogs\OPENNGC_ATTRIBUTION.txt" (
+  echo ERROR: Lite build does not contain catalogs\OPENNGC_ATTRIBUTION.txt.
+  goto :failed
+)
+"%VENV%\Scripts\pyi-archive_viewer.exe" --recursive --brief "%DIST%\AstroStacker_Lite\AstroStacker.exe" > "%WORK%\lite_archive_modules.txt"
+if errorlevel 1 goto :failed
+findstr /C:" numba.core" "%WORK%\lite_archive_modules.txt" >nul
+if errorlevel 1 (
+  echo ERROR: Lite build archive does not contain Numba modules for Fast Engine.
+  echo See %WORK%\lite_archive_modules.txt
+  goto :failed
+)
+findstr /C:" fast_engine.engine" "%WORK%\lite_archive_modules.txt" >nul
+if errorlevel 1 (
+  echo ERROR: Lite build archive does not contain Fast Engine modules.
+  echo See %WORK%\lite_archive_modules.txt
+  goto :failed
+)
+where /r "%DIST%\AstroStacker_Lite" scipy\spatial\*.pyd >nul 2>nul
+if errorlevel 1 (
+  echo ERROR: Lite build does not contain SciPy for Fast Engine.
+  goto :failed
+)
 
 echo Verifying that AI and CUDA payloads are absent...
 where /r "%DIST%\AstroStacker_Lite" *.onnx >nul 2>nul
@@ -162,16 +207,30 @@ if "%ISCC%"=="" (
   exit /b 2
 )
 
-echo Creating AstroStacker31_Lite_Setup.exe...
+echo Creating AstroStacker33_Fast_Lite_Setup.exe...
+if exist "%RELEASE%\AstroStacker33_Fast_Lite_Setup.exe" del /q "%RELEASE%\AstroStacker33_Fast_Lite_Setup.exe"
+set "INNO_LOG=%WORK%\inno_lite.log"
+if exist "%INNO_LOG%" del /q "%INNO_LOG%"
 pushd "%PACKAGING%"
-"%ISCC%" "AstroStacker-Lite.iss"
+"%ISCC%" /O"%INNO_LOG%" "AstroStacker-Lite.iss"
 set "INNO_RESULT=%ERRORLEVEL%"
 popd
-if not "%INNO_RESULT%"=="0" goto :failed
+if not "%INNO_RESULT%"=="0" (
+  echo ERROR: Inno Setup failed with exit code %INNO_RESULT%.
+  if exist "%INNO_LOG%" type "%INNO_LOG%"
+  goto :failed
+)
+if not exist "%RELEASE%\AstroStacker33_Fast_Lite_Setup.exe" (
+  echo ERROR: Inno Setup finished but the Lite installer was not created.
+  echo Expected file:
+  echo   %RELEASE%\AstroStacker33_Fast_Lite_Setup.exe
+  pause
+  exit /b 1
+)
 
 echo.
 echo Lite installer created successfully:
-echo   %RELEASE%\AstroStacker31_Lite_Setup.exe
+echo   %RELEASE%\AstroStacker33_Fast_Lite_Setup.exe
 echo.
 pause
 exit /b 0

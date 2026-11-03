@@ -1,7 +1,7 @@
 // Astro Stacker PixInsight wrapper
 // Runs astro_stacker_cli.py and writes FITS outputs with AS_ prefix.
 
-var AS_STACKER_WRAPPER_VERSION = "3.1";
+var AS_STACKER_WRAPPER_VERSION = "3.3 Fast";
 
 #include <pjsr/StdButton.jsh>
 #include <pjsr/StdDialogCode.jsh>
@@ -13,7 +13,7 @@ var AS_STACKER_WRAPPER_VERSION = "3.1";
 #include <pjsr/SectionBar.jsh>
 
 #feature-id    Utilities > AS_Stacker
-#feature-info  Astro Stacker 3.1 wrapper for PixInsight. Calls the external Python CLI engine.
+#feature-info  Astro Stacker 3.3 Fast wrapper for PixInsight. Calls the external Python CLI engine.
 
 var AS_STACKER_SETTINGS_ID = "AS_Stacker/settings";
 var AS_STACKER_SCRIPT_DIR = File.extractDrive( #__FILE__ ) + File.extractDirectory( #__FILE__ );
@@ -37,9 +37,12 @@ function defaultSettings()
    return {
       python: defaultPython(),
       cli: bundledCliPath(),
+      fastEnginePath: "",
       input: "",
       outputDir: "",
       outputName: "AS_stack.fit",
+      engine: 0,
+      fastRejection: 0,
       flat: "",
       bias: "",
       dark: "",
@@ -281,7 +284,7 @@ function savedPathFromLine( line )
    return match[1].trim();
 }
 
-function createConsoleStreamHandler( onStdoutLine )
+function createConsoleStreamHandler( onStdoutLine, onStderrLine )
 {
    var stdoutBuffer = "";
    var stderrBuffer = "";
@@ -304,7 +307,11 @@ function createConsoleStreamHandler( onStdoutLine )
          if ( line.length == 0 )
             continue;
          if ( isError )
+         {
             Console.warningln( line );
+            if ( onStderrLine )
+               onStderrLine( line );
+         }
          else
          {
             Console.writeln( line );
@@ -325,19 +332,27 @@ function createConsoleStreamHandler( onStdoutLine )
       finish: function()
       {
          if ( stdoutBuffer.length > 0 )
+         {
             Console.writeln( stdoutBuffer );
+            if ( onStdoutLine )
+               onStdoutLine( stdoutBuffer );
+         }
          if ( stderrBuffer.length > 0 )
+         {
             Console.warningln( stderrBuffer );
+            if ( onStderrLine )
+               onStderrLine( stderrBuffer );
+         }
          stdoutBuffer = "";
          stderrBuffer = "";
       }
    };
 }
 
-function runExternalProcessLive( program, args, onStdoutLine )
+function runExternalProcessLive( program, args, onStdoutLine, onStderrLine )
 {
    var process = new ExternalProcess;
-   var handler = createConsoleStreamHandler( onStdoutLine );
+   var handler = createConsoleStreamHandler( onStdoutLine, onStderrLine );
    var started = false;
    var finished = false;
    var sawOutput = false;
@@ -475,6 +490,7 @@ function ASStackerDialog()
 
    var py = labeledEdit( this, "Python:", saved.python );
    var cli = labeledEdit( this, "CLI script:", saved.cli );
+   var fastEnginePath = labeledEdit( this, "Fast Engine folder:", saved.fastEnginePath );
    var input = labeledEdit( this, "Light folder:", saved.input );
    var outputDir = labeledEdit( this, "Output folder:", saved.outputDir );
    var outputName = labeledEdit( this, "Output name:", saved.outputName );
@@ -499,6 +515,13 @@ function ASStackerDialog()
          cli.edit.text = f;
    } );
    cli.sizer.add( cliBrowse );
+
+   fastEnginePath.sizer.add( browseButton( this, function()
+   {
+      var d = chooseDirectory( "Select the folder containing fast_engine" );
+      if ( d.length > 0 )
+         fastEnginePath.edit.text = d;
+   } ) );
 
    var inputBrowse = browseButton( this, function()
    {
@@ -560,6 +583,17 @@ function ASStackerDialog()
    this.stackCombo.addItem( "Mean" );
    this.stackCombo.addItem( "High rejection mean" );
    this.stackCombo.currentItem = Math.max( 0, Math.min( 3, saved.stack ) );
+
+   this.engineCombo = new ComboBox( this );
+   this.engineCombo.addItem( "Classic" );
+   this.engineCombo.addItem( "Fast Engine" );
+   this.engineCombo.currentItem = Math.max( 0, Math.min( 1, saved.engine ) );
+
+   this.fastRejectionCombo = new ComboBox( this );
+   this.fastRejectionCombo.addItem( "Auto (ESD >= 25 frames)" );
+   this.fastRejectionCombo.addItem( "Winsorized" );
+   this.fastRejectionCombo.addItem( "Generalized ESD" );
+   this.fastRejectionCombo.currentItem = Math.max( 0, Math.min( 2, saved.fastRejection ) );
 
    this.bayerCombo = new ComboBox( this );
    this.bayerCombo.addItem( "Auto" );
@@ -712,6 +746,7 @@ function ASStackerDialog()
    {
       var python = py.edit.text.trim();
       var cliPath = cli.edit.text.trim();
+      var fastEngineFolder = fastEnginePath.edit.text.trim();
       var inputPath = input.edit.text.trim();
       var outDir = outputDir.edit.text.trim();
       var outName = asPrefixName( outputName.edit.text.trim() );
@@ -719,6 +754,15 @@ function ASStackerDialog()
       if ( python.length == 0 )
       {
          new MessageBox( "Python executable is not set.", "AS_Stacker", StdIcon_Error, StdButton_Ok ).execute();
+         return;
+      }
+      if ( (python.indexOf( "/" ) >= 0 || python.indexOf( "\\" ) >= 0) && !fileExists( python ) )
+      {
+         new MessageBox(
+            "The configured Python executable does not exist:\n" + python + "\n\n" +
+            "Select the Python executable from the virtual environment where the PixInsight wrapper requirements are installed.",
+            "AS_Stacker - Python path", StdIcon_Error, StdButton_Ok
+         ).execute();
          return;
       }
       if ( !fileExists( cliPath ) )
@@ -737,6 +781,8 @@ function ASStackerDialog()
 
       var alignValues = [ "star_affine", "translation", "ecc_affine", "calibration", "comet", "comet_merge" ];
       var stackValues = [ "sigma", "median", "mean", "high_rejection" ];
+      var engineValues = [ "classic", "fast" ];
+      var rejectionValues = [ "auto", "winsorized", "esd" ];
       var bayerValues = [ "auto", "mono", "RGGB", "BGGR", "GRBG", "GBRG" ];
 
       var args = [
@@ -744,6 +790,8 @@ function ASStackerDialog()
          inputPath,
          "--output-dir", outDir,
          "--output-name", outName,
+         "--engine", engineValues[this.dialog.engineCombo.currentItem],
+         "--fast-rejection", rejectionValues[this.dialog.fastRejectionCombo.currentItem],
          "--align", alignValues[this.dialog.alignCombo.currentItem],
          "--stack", stackValues[this.dialog.stackCombo.currentItem],
          "--sigma", this.dialog.sigmaSpin.value.toString(),
@@ -754,6 +802,8 @@ function ASStackerDialog()
          "--bayer", bayerValues[this.dialog.bayerCombo.currentItem],
          "--processes", this.dialog.processesSpin.value.toString()
       ];
+      if ( fastEngineFolder.length > 0 )
+         args.push( "--fast-engine-path", fastEngineFolder );
 
       var flatPath = flat.edit.text.trim();
       var biasPath = bias.edit.text.trim();
@@ -809,9 +859,12 @@ function ASStackerDialog()
       saveSettings( {
          python: python,
          cli: cliPath,
+         fastEnginePath: fastEngineFolder,
          input: inputPath,
          outputDir: outDir,
          outputName: outName,
+         engine: this.dialog.engineCombo.currentItem,
+         fastRejection: this.dialog.fastRejectionCombo.currentItem,
          flat: flatPath,
          bias: biasPath,
          dark: darkPath,
@@ -887,7 +940,7 @@ function ASStackerDialog()
    this.cancelButton.dialog = this;
 
    this.info = new Label( this );
-   this.info.text = "PixInsight wrapper for Astro Stacker CLI. Flat/Bias/Dark accepts either a master file or a folder. For comet modes, select the first and last frames and enter full-resolution nucleus coordinates read in PixInsight.";
+   this.info.text = "PixInsight wrapper for Astro Stacker 3.3 Fast CLI. Fast Engine supports mono/Bayer 2D FIT/FITS with translation, star, or ECC alignment; unsupported inputs/modes fall back to Classic. Flat/Bias/Dark accepts a master file or folder. For comet modes, mark first and last nucleus coordinates.";
    this.info.wordWrapping = true;
    this.info.frameStyle = FrameStyle_Box;
    this.info.margin = 6;
@@ -934,12 +987,15 @@ function ASStackerDialog()
    this.sizer.add( this.info );
    this.sizer.add( py.sizer );
    this.sizer.add( cli.sizer );
+   this.sizer.add( fastEnginePath.sizer );
    this.sizer.add( input.sizer );
    this.sizer.add( outputDir.sizer );
    this.sizer.add( outputName.sizer );
    this.sizer.add( this.calibrationBar );
    this.sizer.add( this.calibrationControl );
    this.sizer.add( comboRow( this, "Alignment:", this.alignCombo ) );
+   this.sizer.add( comboRow( this, "Engine:", this.engineCombo ) );
+   this.sizer.add( comboRow( this, "Fast rejection:", this.fastRejectionCombo ) );
    this.sizer.add( comboRow( this, "Stacking:", this.stackCombo ) );
    this.sizer.add( comboRow( this, "Bayer FIT:", this.bayerCombo ) );
    this.sizer.add( this.sigmaSpin );

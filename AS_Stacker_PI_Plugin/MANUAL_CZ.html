@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Astro Stacker 3.1 - uživatelský manuál</title>
+<title>Astro Stacker 3.3 Fast - uživatelský manuál</title>
 <style>
 @page { margin: 18mm 16mm; }
 body {
@@ -41,7 +41,7 @@ strong { color: #111827; }
 </style>
 </head>
 <body>
-<h1>Astro Stacker 3.1 - uživatelský manuál</h1>
+<h1>Astro Stacker 3.3 Fast - uživatelský manuál</h1>
 <p>Astro Stacker slouží ke skládání astronomických snímků z DSLR, bezzrcadlovek, astronomických kamer a chytrých dalekohledů. Umí načíst sekvenci Light snímků, volitelně použít Flat/Bias/Dark kalibraci, zarovnat snímky podle hvězd nebo komety, složit výsledek a nabídnout základní úpravy náhledu pro kontrolu a export.</p>
 <p>Program se spouští s krátkým intro obrázkem a hlavní okno se otevře maximalizované, aby měl uživatel dost prostoru pro náhled, panely i diagnostickou tabulku. Lineární XISF/FIT výstup zůstává vhodný pro další zpracování. Většina úprav v pravém panelu ovlivňuje hlavně náhled a export do PNG/JPG/TIFF, ne původní lineární data.</p>
 <h2>1. Co program umí</h2>
@@ -58,6 +58,8 @@ strong { color: #111827; }
 <li>Náhled s histogramem, křivkami, barvami, vyvážením pozadí a funkcí Balance.</li>
 <li>Export lineárního XISF/FIT nebo vizuálně upraveného PNG/JPG/TIFF.</li>
 <li>Ovládání jedné nebo více ASCOM Alpaca kamer se společnou složkou pro Live Stack.</li>
+<li>Plate solving přes automatický režim, CEDAR, ASTAP CLI nebo Tetra3.</li>
+<li>Popisky vyřešeného snímku pomocí katalogů Messier, NGC, IC a Sharpless.</li>
 <li>Volitelný PixInsight wrapper pro spuštění CLI stackeru přímo z PixInsightu.</li>
 </ul>
 <h2>2. Rychlý postup pro běžné skládání</h2>
@@ -92,6 +94,24 @@ strong { color: #111827; }
 <p>Každá označená kamera pracuje samostatně, zobrazuje vlastní stav a ukládá dokončené expozice do stejné složky. Live Stack čeká na úplné dopsání souboru a umí bezpečně zpracovat snímky, které dorazí z více kamer téměř současně.</p>
 <p>Všechny kamery musí být z počítače dostupné současně, obvykle přes jednu LAN, Wi-Fi router nebo více správně nastavených síťových adaptérů. Přímé Wi-Fi spojení s kamerou může odpojit běžný internet. Vyhledávání používá Alpaca discovery i přímý dotaz na zadanou adresu.</p>
 <p>Astro Stacker podporuje obrazová data Alpaca JSON i binární odpověď <code>ImageBytes</code>. Bayer metadata dodaná kamerou se zachovají ve FIT souboru pro automatický debayering. Rozhraní bylo otestováno s kamerami Pegasus SmartEye a Seestar.</p>
+<h2>2B. Plate solving a katalogové popisky</h2>
+<p>Menu <strong>Plate</strong> nabízí offline plate solving pro aktuálně otevřený snímek nebo složený výsledek. Hodí se pro zjištění souřadnic, kontrolu rotace pole, výpočet měřítka v obloukových sekundách na pixel a pro doplnění popisků objektů do vizuálního snímku.</p>
+<h3>Řešicí backendy</h3>
+<ul>
+<li><strong>Auto</strong> zkusí nejdříve CEDAR, potom ASTAP CLI a nakonec Tetra3. Po prvním úspěšném řešení se zastaví.</li>
+<li><strong>CEDAR</strong> používá lokální implementaci cedar-solve a kompatibilní databázi ve stylu Tetra3, tedy soubor <code>.npz</code>.</li>
+<li><strong>ASTAP CLI</strong> volá externí příkazový solver ASTAP a vybranou ASTAP databázi, například <code>d50</code>.</li>
+<li><strong>Tetra3</strong> používá ESA Tetra3 a kompatibilní lokální <code>.npz</code> databázi.</li>
+</ul>
+<p>ASTAP CLI zkouší zadané zorné pole kratší strany a blízké hodnoty <strong>-10 %</strong>, <strong>+10 %</strong>, <strong>-30 %</strong> a <strong>+30 %</strong>. CEDAR a Tetra3 potřebují databázi odpovídající zornému poli snímku. Pro menší zorná pole může být potřeba vlastní databáze.</p>
+<p>Okna solverů si pamatují poslední FOV, cesty k databázím, cestu k ASTAP CLI, složku CEDAR, timeout, okraj snímku a další nastavení. Opakované testování je tak rychlejší.</p>
+<p>Pro plate solving Astro Stacker interně připraví monochromatický obraz. Otevřené FIT soubory může předat přímo ASTAPu, aby externí solver mohl využít původní FIT hlavičku.</p>
+<h3>Výsledek</h3>
+<p>Úspěšné řešení zobrazí RA, Dec, roll, FOV, měřítko, velikost solver obrazu, diagnostiku shod a dobu výpočtu. RA a Dec se zobrazí v desetinných stupních i ve standardním astronomickém zápisu.</p>
+<h3>Katalogové popisky</h3>
+<p>Po úspěšném řešení zvol <strong>Plate &gt; Popisky katalogových objektů</strong>. Astro Stacker promítne objekty z vestavěného lokálního katalogu do snímku. Katalog obsahuje Messier, NGC, IC a Sharpless HII oblasti.</p>
+<p>Volba <strong>Plate &gt; Smazat popisky objektů</strong> překryvné popisky odstraní.</p>
+<p>Katalogové popisky se zahrnou do vizuálního exportu PNG/JPG/TIFF. Lineární FIT/FITS a XISF export zůstává čistý bez vizuálních popisků.</p>
 <h2>3. Levý panel - skládání</h2>
 <p>Levý i pravý boční panel lze schovat malou šipkou v levém horním rohu panelu.</p>
 <p>Po schování zůstane jen úzký proužek se šipkou pro opětovné zobrazení. Na</p>
@@ -304,7 +324,7 @@ strong { color: #111827; }
 <h2>9. PixInsight wrapper</h2>
 <p>Release balíček obsahuje volitelný AS_Stacker wrapper pro PixInsight. Wrapper umožňuje spustit CLI verzi stackeru přímo z PixInsightu a po dokončení otevřít výsledný FIT v PixInsightu.</p>
 <p>Pro wrapper je potřeba nastavit Python prostředí, ve kterém jsou nainstalované potřebné balíčky.</p>
-<p>Balíček wrapperu ve verzi 3.1 obsahuje aktuální skládací jádro, volbu Satellite trail, oba DRUNet modely a stellar model pro AI dekonvoluci hvězd. Celou složku <code>AS_Stacker_PI_Plugin</code> ponech pohromadě. CLI wrapper vytváří lineární FIT výstup, proto se na složený FIT nepoužije odšumění ani dekonvoluce určená pouze pro náhled.</p>
+<p>Balíček wrapperu ve verzi 3.3 Fast obsahuje aktuální skládací jádro, volbu Satellite trail, oba DRUNet modely a stellar model pro AI dekonvoluci hvězd. Celou složku <code>AS_Stacker_PI_Plugin</code> ponech pohromadě. CLI wrapper vytváří lineární FIT výstup, proto se na složený FIT nepoužije odšumění ani dekonvoluce určená pouze pro náhled.</p>
 <h2>10. Doporučené postupy</h2>
 <h3>Běžná deep-sky sekvence</h3>
 <ul>
@@ -356,19 +376,20 @@ strong { color: #111827; }
 <h3>Windows instalátor</h3>
 <p>Podpora ASCOM Alpaca kamer používá standardní síťové komponenty a nevyžaduje žádný další Python balíček.</p>
 <ol>
-<li>Spusť <code>AstroStacker31_Setup.exe</code>.</li>
+<li>Spusť <code>AstroStacker33_Fast_CPU_Setup.exe</code>.</li>
 <li>Instalátor obsahuje CPU aplikaci a volitelně NVIDIA CUDA build. CUDA podporu zvol jen na Windows počítači s podporovanou NVIDIA kartou a aktuálním NVIDIA ovladačem.</li>
 <li>Instalátor obsahuje také Microsoft Visual C++ Runtime a podle potřeby jej spustí tiše na pozadí.</li>
-<li>Pro uživatele, kteří chtějí co nejmenší CPU verzi bez AI odšumění, CUDA, ONNX Runtime, PyTorch a PixInsight wrapperu, lze vytvořit <code>AstroStacker31_Lite_Setup.exe</code>.</li>
+<li>Pro uživatele, kteří chtějí co nejmenší CPU verzi bez AI odšumění, CUDA, ONNX Runtime, PyTorch a PixInsight wrapperu, lze vytvořit <code>AstroStacker33_Fast_Lite_Setup.exe</code>.</li>
 </ol>
 <h3>macOS DMG</h3>
 <ol>
-<li>Otevři <code>AstroStacker31_macOS.dmg</code>.</li>
+<li>Otevři <code>AstroStacker33_Fast_macOS.dmg</code>.</li>
 <li>Přetáhni <strong>AstroStacker.app</strong> do Applications.</li>
 <li>Balík aplikace obsahuje ONNX Runtime pro AI nástroje a PyTorch pro Apple Metal/MPS akceleraci skládání.</li>
 </ol>
 <h3>Zdrojová instalace pro testování</h3>
 <p>Vývojář může na macOS stále použít <code>install_astro_stacker_macos.command</code>, případně ve Windows vytvořit Python prostředí ručně. Běžní uživatelé by měli použít samostatný instalátor nebo DMG.</p>
-<p>Samostatný Windows instalátor a macOS DMG už obsahují intro obrázek, český/anglický manuál, oba DRUNet modely, stellar model pro AI dekonvoluci hvězd a balíček PixInsight wrapperu. Nevyžadují samostatnou instalaci Pythonu.</p>
+<p>Volitelné plate-solving backendy při spuštění ze zdrojového kódu potřebují vlastní externí soubory: ESA Tetra3 potřebuje kompatibilní <code>.npz</code> databázi, CEDAR lokální složku <code>cedar-solve</code> a kompatibilní databázi a ASTAP CLI nainstalovaný příkazový solver ASTAP včetně vybrané hvězdné databáze.</p>
+<p>Samostatný Windows instalátor a macOS DMG už obsahují intro obrázek, český/anglický manuál, oba DRUNet modely, stellar model pro AI dekonvoluci hvězd, vestavěný katalog objektů a balíček PixInsight wrapperu. Nevyžadují samostatnou instalaci Pythonu.</p>
 </body>
 </html>

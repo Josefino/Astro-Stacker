@@ -4,7 +4,7 @@ Astro Stacker is a desktop application for astronomical image stacking, calibrat
 
 The application focuses on a practical workflow: load a folder of light frames, optionally apply calibration frames, align the sequence, stack it, inspect rejected frames, and export either a linear FIT/FITS result or a stretched visual image.
 
-Current application version: **3.1**
+Current application version: **3.3 Fast**
 
 ## Main Features
 
@@ -23,12 +23,17 @@ Current application version: **3.1**
 - Bayer FIT handling with Auto, Mono, RGGB, BGGR, GRBG, and GBRG modes.
 - GPU stacking support where available. Aligned frames are streamed to CUDA or Metal/MPS in row tiles to avoid a second full-stack RAM copy.
 - CPU multiprocessing and tiled CPU stacking for large datasets.
+- Fast Engine for tiled, low-memory stacking of mono/Bayer 2D FIT/FITS sequences; RGB/cube FITS and unsupported modes require the classic engine.
+- RAM preflight for classic alignment prevents unsafe full-resolution frame accumulation; large individual frames bypass multiprocessing result transfer to avoid Windows pipe/pickle failures.
 - ASCOM Alpaca control for one or more cameras, including synchronized capture into a shared Live Stack folder.
 - Per-camera file identifiers in file names and FIT metadata for distinguishing frames from identical cameras.
+- Offline plate solving through Auto, CEDAR, ASTAP CLI, and Tetra3 backends.
+- Catalog object annotations for solved images using the bundled Messier, NGC, IC, and Sharpless catalog.
+- Plate solver dialogs remember FOV, database paths, ASTAP/CEDAR paths, timeout, and related settings.
 - PixInsight wrapper support.
 - Simple and Advanced UI modes.
 - Preview tools: Balance, adjustable STF strength, Auto WB, crop, background neutralization, polynomial gradient removal, histogram, flip/rotate, color correction, synthetic flat, vignette correction, SCNR Green, and Astro Denoise.
-- Linear FIT/FITS export plus visual TIFF/PNG export.
+- Linear FIT/FITS export plus visual TIFF/PNG/JPG export.
 
 ## Supported Formats
 
@@ -45,6 +50,7 @@ Recommended output formats:
 - **FIT/FITS** for linear astronomical data and further processing.
 - **TIFF** for 16-bit stretched visual export. External 16-bit TIFF files are also loaded without reducing their tonal depth.
 - **PNG** for 8-bit preview/share export.
+- **JPG** for compact preview/share export.
 
 ## Basic Workflow
 
@@ -56,7 +62,8 @@ Recommended output formats:
 6. For smart-telescope mosaic sequences, enable **Mosaic - expand canvas** in Advanced mode.
 7. Start stacking.
 8. Use the right panel to adjust the preview.
-9. Save a linear FIT/FITS file for processing, or export a stretched TIFF/PNG image.
+9. Optionally run Plate solving and annotate catalog objects.
+10. Save a linear FIT/FITS file for processing, or export a stretched TIFF/PNG/JPG image.
 
 ## ASCOM Alpaca Cameras
 
@@ -71,6 +78,36 @@ the same Live Stack folder.
 
 Alpaca support uses standard network components and does not require an extra
 Python package.
+
+## Plate Solving and Catalog Annotations
+
+The **Plate** menu provides experimental offline plate solving for the current
+opened or stacked image.
+
+Available backends:
+
+- **Auto** tries CEDAR first, then ASTAP CLI, then Tetra3, and stops after the
+  first successful solution.
+- **CEDAR** uses the local `cedar-solve` implementation and a compatible `.npz`
+  database.
+- **ASTAP CLI** calls an external ASTAP command-line solver and its selected
+  database, for example `d50`.
+- **Tetra3** uses ESA Tetra3 and a compatible `.npz` database.
+
+ASTAP automatically tries the entered short-side FOV and nearby `-10%`, `+10%`,
+`-30%`, and `+30%` values. Solver dialogs remember the last used FOV, database
+paths, ASTAP path, CEDAR folder, timeout, and related settings.
+
+After a successful solution, **Annotate catalog objects** overlays known objects
+from the bundled local catalog. The catalog contains:
+
+- Messier objects
+- NGC objects
+- IC objects
+- Sharpless HII regions
+
+Catalog labels are drawn into visual PNG/JPG/TIFF exports. Linear FIT/FITS and
+XISF exports remain clean data without visual labels.
 
 ## Mosaic Mode
 
@@ -175,6 +212,18 @@ model can be selected from the right panel:
 pip install onnxruntime
 ```
 
+Optional plate-solving support:
+
+```bash
+pip install "git+https://github.com/esa/tetra3.git"
+```
+
+CEDAR can be tested by cloning `https://github.com/smroid/cedar-solve` and
+selecting that folder in the CEDAR plate-solving dialog. ASTAP CLI is external;
+install ASTAP separately and select the `astap_cli` executable in the ASTAP
+dialog. The bundled `catalogs/messier_ngc.csv` file provides object labels for
+solved images.
+
 Run:
 
 ```bash
@@ -186,9 +235,10 @@ python astro_stacker_app.py
 Ready-to-run installer build scripts are available in the `packaging` folder.
 They create:
 
-- `AstroStacker31_Setup.exe` for Windows, with optional NVIDIA CUDA support.
-- `AstroStacker31_Lite_Setup.exe` for the compact Windows CPU-only edition.
-- `AstroStacker31_macOS.dmg` for macOS, with Apple Metal/MPS support.
+- `AstroStacker33_Fast_CPU_Setup.exe` for the full Windows CPU edition.
+- `AstroStacker33_Fast_CUDA_Setup.exe` for the full Windows CUDA edition.
+- `AstroStacker33_Fast_Lite_Setup.exe` for the compact Windows CPU-only edition.
+- `AstroStacker33_Fast_macOS.dmg` for macOS, with Apple Metal/MPS support.
 
 See [`packaging/README_BUILD.md`](packaging/README_BUILD.md) for the exact
 requirements, commands, CUDA packaging, macOS signing, and notarization.
